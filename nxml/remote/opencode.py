@@ -25,7 +25,11 @@ wird zwischengespeichert, im Speicher und, falls vorhanden, in der nweb-Persiste
         {"type": "ropencode", "op": "list_issues", "refresh": 1}        gemerkte Abfrage ignorieren
 
     Lesende Ops (QUERY_OPS) merkt er sich im RAM: eine gleiche, noch ausstehende Abfrage wird nicht erneut gesendet
-    (gleiche remote_guid), ihr Ergebnis wird query_ttl Sekunden wiederverwendet. Schreibende Ops verwerfen das.
+    (gleiche remote_guid), ihr Ergebnis wird query_ttl Sekunden wiederverwendet. Danach wird neu gefragt, bis zur
+    Antwort liefert er die alte (refreshing=True, cached_at). Schreibende Ops machen gemerkte Antworten veraltet.
+
+    Die Ziel-Instanz holt Jobs aus MongoDB nur alle mongo_job_cron Sekunden ab (Standard 623), dort z.B.
+    mongo_job_cron=20 setzen, sonst dauert jede Antwort bis zu ~10 Minuten.
 
     Bei do_issue ist wait der Parameter von do_issue (auf das Ende des Issues warten), die Antwort der Ziel-Instanz
     wird dann bis zu timeout Sekunden abgewartet.
@@ -38,7 +42,7 @@ wird zwischengespeichert, im Speicher und, falls vorhanden, in der nweb-Persiste
 import json
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from nwebclient import runner as r
 from nwebclient import base as b
@@ -96,6 +100,7 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
         self.keep = int(keep)
         self.query_ttl = float(query_ttl)
         self.queries = {}              # Abfrage (JSON) -> {key, ts}, ts: Zeitpunkt der Antwort, None: ausstehend
+        self.done = deque(maxlen=50)   # zuletzt beantwortete Jobs (Seite Pending), neueste zuerst
         self.results = OrderedDict()   # key -> Ergebnis der Ziel-Instanz
         self.events = {}               # key -> Event für wartende Jobs
         self.cache = {}                # Cache-Schlüssel -> {ts, result}
@@ -127,8 +132,26 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
         return op + (' ' + (text if len(text) <= 30 else text[:27] + '...') if text else '')
 
     def on_remote_result(self, meta: dict, result: dict):
-        """ unter remote_lock """
+        """ unter remote_lock: Ergebnis zuerst ablegen, damit ein Fehler danach es nicht verliert """
         key = meta['key']
+        if not isinstance(result, dict):
+            result = self.fail(f'Ungültige Antwort von {self.target}: {result!r:.200}')
+        self.results[key] = result
+        while len(self.results) > self.keep:
+            self.results.popitem(last=False)
+        self.done.appendleft(dict(guid=key, label=meta.get('label', ''), ts=meta.get('ts'), finished=time.time(),
+                                  success=bool(result.get('success', False)), message=str(result.get('message', ''))))
+        event = self.events.pop(key, None)
+        try:
+            self.on_remote_result_meta(meta, key, result)
+        except Exception as e:
+            self.remote_error = f'Ergebnis {meta.get("label", key)}: {type(e).__name__}: {e}'
+        finally:
+            if event is not None:
+                event.set()
+
+    def on_remote_result_meta(self, meta: dict, key, result: dict):
+        """ unter remote_lock: Cache und gemerkte Abfragen nachführen """
         if result.get('success', False):
             if meta.get('cache_key'):
                 self.cache_put(meta['cache_key'], result)
@@ -136,16 +159,11 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
                 self.cache_set_model(**meta['set_model'])
         query = self.queries.get(meta.get('query'))
         if query is not None and query['key'] == key:
+            query['key'] = None
             if result.get('success', False):
-                query['ts'] = time.time()
-            else:
+                query['ts'], query['result'] = time.time(), result
+            elif query['result'] is None:
                 self.queries.pop(meta['query'], None)  # Fehler nicht merken, der nächste Aufruf fragt neu
-        self.results[key] = result
-        while len(self.results) > self.keep:
-            self.results.popitem(last=False)
-        event = self.events.pop(key, None)
-        if event is not None:
-            event.set()
 
     # --- Cache (nweb-Persistence, system__setting) --------------------------------------------
 
@@ -237,34 +255,38 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
         with self.remote_lock:
             return self.results.get(key)
 
-    def query_key(self, sig):
-        """ unter remote_lock: guid einer gleichen ausstehenden bzw. noch gültigen beantworteten Abfrage oder None """
-        query = self.queries.get(sig)
-        if query is None:
-            return None
+    MAX_QUERIES = 200
+
+    def query_pending(self, query) -> bool:
+        """ unter remote_lock: die zuletzt gesendete Abfrage wartet noch auf ihre Antwort """
         key = query['key']
-        if query['ts'] is None:
-            if key in self.events or any(m.get('key') == key for m in self.remote_pending.values()):
-                return key
-        elif key in self.results and (self.query_ttl <= 0 or time.time() - query['ts'] <= self.query_ttl):
-            return key
-        self.queries.pop(sig, None)
-        return None
+        return key is not None and (key in self.events or
+                                    any(m.get('key') == key for m in self.remote_pending.values()))
 
     def send_query(self, job: dict, wait=None, run_async=False, refresh=False):
-        """ lesende Op: eine gleiche Abfrage nicht erneut senden, sondern deren guid bzw. Ergebnis verwenden """
+        """
+          lesende Op: die letzte erfolgreiche Antwort wird sofort geliefert, solange sie jünger als query_ttl ist.
+          Ist sie älter (oder refresh=1), wird neu gefragt und bei async die alte Antwort mit refreshing=True
+          geliefert, damit die Seite nicht leer bleibt. Eine noch ausstehende gleiche Abfrage wird nie erneut gesendet.
+        """
         sig = json.dumps(job, sort_keys=True, default=str)
         with self.remote_lock:
-            key = None if refresh else self.query_key(sig)
-            if key is None:
-                key = u.guid()
-                self.queries[sig] = dict(key=key, ts=None)
-                new = True
-            else:
-                new = False
-        if new:
-            return self.send(job, wait, run_async, key=key, query=sig)
-        return self.answer(key, wait, run_async)
+            query = self.queries.get(sig)
+            if query is None:
+                query = self.queries[sig] = dict(key=None, ts=0, result=None)
+                while len(self.queries) > self.MAX_QUERIES:
+                    self.queries.pop(next(iter(self.queries)))
+            last = query['result']
+            if last is not None and not refresh and (self.query_ttl <= 0 or time.time() - query['ts'] <= self.query_ttl):
+                return {**last, 'cached_at': query['ts']}
+            new = not self.query_pending(query)
+            if new:
+                query['key'] = u.guid()
+            key = query['key']
+        res = self.send(job, wait, run_async, key=key, query=sig) if new else self.answer(key, wait, run_async)
+        if last is not None and res.get('pending'):
+            return {**last, 'cached_at': query['ts'], 'refreshing': True, 'remote_guid_refresh': key}
+        return res
 
     def send(self, job: dict, wait=None, run_async=False, key=None, **meta):
         """ Job an die Ziel-Instanz, run_async: nur einstellen, sonst bis zu wait Sekunden auf die Antwort warten """
@@ -280,7 +302,9 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
         except Exception as e:
             with self.remote_lock:
                 self.events.pop(key, None)
-                self.queries.pop(meta.get('query'), None)
+                query = self.queries.get(meta.get('query'))
+                if query is not None and query['key'] == key:
+                    query['key'] = None
             self.set_remote_error(str(e))
             return self.fail(str(e))
         return self.answer(key, wait, run_async)
@@ -315,7 +339,8 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
             if op in self.QUERY_OPS:
                 return self.send_query(self.job(data), wait, run_async, is_true(data.get('refresh', 0)))
             with self.remote_lock:
-                self.queries = {}  # schreibende Op: gemerkte Abfragen sind danach veraltet
+                for query in self.queries.values():
+                    query['ts'] = 0  # schreibende Op: gemerkte Antworten sind veraltet, werden aber bis zur neuen gezeigt
             meta = {}
             if op == 'set_model':
                 meta['set_model'] = {'provider': str(data.get('provider', '')), 'model': str(data.get('model', ''))}
@@ -371,8 +396,9 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
                          age=int(now - (m.get('ts') or now)), query=bool(m.get('query')),
                          cached=bool(m.get('cache_key')))
                     for m in pending]
+            done = list(self.done)
             error = self.remote_error
-        return self.success(jobs=jobs, target=self.target, error=error, timeout=self.timeout)
+        return self.success(jobs=jobs, done=done, target=self.target, error=error, timeout=self.timeout)
 
     def set_target(self, value):
         """ setvar target: Cache und Ergebnisse gelten je Ziel """
@@ -382,6 +408,7 @@ class RemoteOpenCode(OpenCodeAgent, RemoteJobMixin):
                 return
             self.target = value
             self.cache, self.remote_pending, self.results, self.queries = {}, {}, OrderedDict(), {}
+            self.done.clear()
             self.remote_error = ''
             self.cache_loaded = False
 
@@ -400,6 +427,8 @@ PENDING_HTML = """
 <div class="oc-row"><button id="oc-refresh">Aktualisieren</button> <span id="oc-count"></span></div>
 <div class="oc-msg" id="oc-msg"></div>
 <table class="oc-table" id="oc-pending"></table>
+<h3>Zuletzt beantwortet</h3>
+<table class="oc-table" id="oc-done"></table>
 """
 
 PENDING_JS = r"""
@@ -418,6 +447,13 @@ function load() {
         + '<td>' + (x.query ? 'Abfrage (gemerkt)' : x.cached ? 'Abfrage (Cache)' : 'Aktion') + '</td>'
         + '<td><small><code>' + esc(x.guid) + '</code></small></td></tr>').join('')
       + (r.jobs.length ? '' : '<tr><td colspan="5"><i>keine wartenden Jobs</i></td></tr>');
+    const time = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString() : '';
+    $('oc-done').innerHTML = '<tr><th>Job</th><th>Gesendet</th><th>Antwort</th><th>Status</th><th>Meldung</th></tr>'
+      + r.done.map((x) => '<tr><td><b>' + esc(x.label) + '</b></td><td>' + time(x.ts) + '</td><td>' + time(x.finished) + '</td>'
+        + '<td><span class="oc-st ' + (x.success ? 'ok">ok' : 'err">Fehler') + '</span></td>'
+        + '<td>' + esc(x.message) + ' <a target="_blank" href="/?type=' + encodeURIComponent(OC.type)
+        + '&op=remote_result&guid=' + encodeURIComponent(x.guid) + '">Antwort</a></td></tr>').join('')
+      + (r.done.length ? '' : '<tr><td colspan="5"><i>noch keine Antworten</i></td></tr>');
   });
 }
 $('oc-refresh').onclick = load;

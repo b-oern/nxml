@@ -638,7 +638,7 @@ function post(data) {
   return send({ ...data, async: 1 }).then((r) => {
     remoteStatus();
     return r.remote_guid ? remoteWait(r.remote_guid) : r;
-  });
+  }).catch((e) => ({ success: false, message: data.op + ': ' + e }));
 }
 function remoteWait(guid) {
   return new Promise((ok) => setTimeout(ok, OC.poll_ms)).then(() => send({ op: 'remote_result', guid: guid }))
@@ -730,7 +730,7 @@ $('oc-run').onclick = () => {
 function statusClass(i) { return i.success === true ? 'ok' : (i.success === false ? 'err' : ''); }
 function renderParts(el, sid) {
   post({ op: 'session_messages', session_id: sid }).then((r) => {
-    if (!r.success) { el.textContent = r.message; return; }
+    if (!r.success) { el.textContent = r.message || 'Fehler'; return; }
     el.innerHTML = r.messages.filter((m) => m.role !== 'user').map((m) => m.parts.map((p) => p.type === 'tool'
       ? '<div class="oc-part tool">' + esc(p.tool) + ' [' + esc(p.status) + '] ' + esc(p.title) + (p.error ? ' - ' + esc(p.error) : '') + '</div>'
       : '<div class="oc-part ' + p.type + '">' + esc(p.text) + '</div>').join('')).join('<hr>');
@@ -738,7 +738,7 @@ function renderParts(el, sid) {
 }
 function loadIssues() {
   return post({ op: 'list_issues' }).then((r) => {
-    if (!r.success) return;
+    if (!r.success) { msg('oc-msg', 'Issues: ' + r.message, true); return; }
     const box = $('oc-issues');
     if (!r.issues.length) { box.innerHTML = '<i>noch keine</i>'; return; }
     box.innerHTML = r.issues.map((i) => '<div class="oc-issue"><h4>' + esc(i.branch)
@@ -768,7 +768,7 @@ function repoPath() {
 }
 function loadRepos() {
   return post({ op: 'list_repos' }).then((r) => {
-    if (!r.success) return;
+    if (!r.success) { msg('oc-msg', 'Repositories: ' + r.message, true); return; }
     const sel = $('oc-repo');
     sel.innerHTML = '';
     sel.add(new Option('Projekt (' + r.project.path + ')', ''));
@@ -776,12 +776,17 @@ function loadRepos() {
     sel.add(new Option('anderer Pfad …', '__path'));
     const pre = new URLSearchParams(location.search).get('repo');
     sel.value = pre != null && [...sel.options].some((o) => o.value === pre) ? pre : r.selected;
-    sel.onchange();
+    showPath();
+    if (sel.value !== r.selected && sel.value !== '__path') post({ op: 'select_repo', name: sel.value });
   });
 }
+function showPath() {
+  $('oc-path').style.display = $('oc-repo').value === '__path' ? '' : 'none';
+}
+// select_repo nur bei einer Änderung, nicht bei jedem Seitenaufruf (bei RemoteOpenCode wäre das jedes Mal ein Job)
 $('oc-repo').onchange = () => {
   const v = $('oc-repo').value;
-  $('oc-path').style.display = v === '__path' ? '' : 'none';
+  showPath();
   if (v !== '__path') post({ op: 'select_repo', name: v });
 };
 loadRepos();
