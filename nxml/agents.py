@@ -457,12 +457,17 @@ class OpenCodeAgent(r.BaseJobExecutor):
     @op("Erstellt den Branch feat_<name>, lässt opencode task_text bearbeiten, committet und pusht den Branch. "
         "path: Repository-Name aus repos oder Pfad (Standard: ausgewähltes Repository bzw. project_path), wait=False: läuft im Hintergrund, Stand über op=list_issues",
         result={'success': 'bool', 'message': 'str', 'issue': 'dict'})
-    def do_issue(self, name: str, task_text: str, path: str = '', wait: bool = False):
+    def do_issue(self, name: str, task_text: str, path: str = '', wait: bool = False, provider: str = None,
+                 model: str = None):
         """ erstellt einen Branch feat_$name und lässt opencode den task_text bearbeiten,
-            danach wird der Branch committet und gepusht. Provider/Modell: self.provider, self.model (set_model)
-            :param path: Name aus repos oder Pfad eines Git-Repositorys, Standard: ausgewähltes Repo bzw. project_path """
+            danach wird der Branch committet und gepusht.
+            :param path: Name aus repos oder Pfad eines Git-Repositorys, Standard: ausgewähltes Repo bzw. project_path
+            :param provider: Provider nur für dieses Issue, None: self.provider (set_model)
+            :param model: Modell nur für dieses Issue, None: self.model (set_model) """
+        provider = self.provider if provider is None else provider
+        model = self.model if model is None else model
         try:
-            issue = self._issue(name, task_text, self.provider, self.model, path)
+            issue = self._issue(name, task_text, provider, model, path)
         except OpenCodeError as e:
             return self.fail(str(e))
         if wait:
@@ -719,8 +724,19 @@ $('oc-run').onclick = () => {
   const name = $('oc-name').value.trim(), task = $('oc-task').value.trim();
   if (!name || !task) { msg('oc-msg', 'Name und Aufgabe angeben', true); return; }
   $('oc-run').disabled = true;
-  post({ op: 'set_model', provider: $('oc-provider').value, model: $('oc-model').value })
-    .then(() => post({ op: 'do_issue', name: name, task_text: task, path: repoPath() }))
+  // Provider/Modell gehen mit dem Issue mit: ein einziger Job, kein vorheriges set_model, auf dessen Antwort
+  // (bei RemoteOpenCode ggf. Minuten) gewartet werden müsste
+  const job = { op: 'do_issue', name: name, task_text: task, path: repoPath(),
+                provider: $('oc-provider').value, model: $('oc-model').value };
+  if (OC.remote) {
+    send({ ...job, async: 1 }).then((r) => {
+      remoteStatus();
+      msg('oc-msg', r.success ? 'Issue an ' + OC.target + ' gesendet, der Stand erscheint unter Issues, sobald die Ziel-Instanz es übernommen hat' : r.message, !r.success);
+      if (r.success) $('oc-task').value = '';
+    }).catch((e) => msg('oc-msg', String(e), true)).finally(() => { $('oc-run').disabled = false; });
+    return;
+  }
+  post(job)
     .then((r) => {
       msg('oc-msg', r.message, !r.success);
       if (r.success) { $('oc-task').value = ''; open[r.issue.id] = true; }
