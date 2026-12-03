@@ -622,6 +622,7 @@ OPENCODE_CSS = """
 .oc-part.reasoning { opacity: .6; font-style: italic; }
 .oc-selected td { background: #2a71; }
 .oc-part.info { font-size: 85%; opacity: .7; }
+.oc-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .oc-table { border-collapse: collapse; }
 .oc-table td, .oc-table th { border: 1px solid #8886; padding: 3px 8px; text-align: left; }
 """
@@ -678,7 +679,8 @@ OPENCODE_ISSUES_HTML = """
 <textarea id="oc-task" rows="8" placeholder="Aufgabe für opencode"></textarea>
 <div class="oc-row"><button id="oc-run">Branch anlegen, bearbeiten, committen und pushen</button></div>
 <div class="oc-msg" id="oc-msg"></div>
-<h3>Issues</h3>
+<div class="oc-head"><h3>Issues</h3>
+  <label title="Issues nicht mehr automatisch neu laden"><input type="checkbox" id="oc-pause"> Aktualisierung anhalten</label></div>
 <div id="oc-issues"></div>
 """
 
@@ -759,9 +761,15 @@ function loadIssues() {
     box.querySelectorAll('button[data-abort]').forEach((b) => {
       b.onclick = () => post({ op: 'abort', session_id: b.dataset.abort }).then((x) => msg('oc-msg', x.message, !x.success));
     });
-    if (r.issues.some((i) => i.success == null)) setTimeout(loadIssues, 3000);
+    clearTimeout(issuesTimer);
+    if (!$('oc-pause').checked && r.issues.some((i) => i.success == null)) issuesTimer = setTimeout(loadIssues, 3000);
   });
 }
+let issuesTimer = null;
+$('oc-pause').onchange = () => {
+  clearTimeout(issuesTimer);
+  if (!$('oc-pause').checked) loadIssues();
+};
 function repoPath() {
   const v = $('oc-repo').value;
   return v === '__path' ? $('oc-path').value.trim() : v;
