@@ -120,6 +120,32 @@ Jobs warten bis zur Antwort (höchstens `wait` Sekunden, Standard 600); mit `asy
 Die Antwortzeit hängt vom Ticker der Ziel-Instanz ab (z.B. `mongo_job_cron`) und von `poll_interval` (Standard 10 s).
 Test ohne zweite Instanz: `store: nxrunner.jobstore:DirectJobStore` und `RemoteLmStudio(target="local", store="store", poll_interval=1)`.
 
+## OpenAI-kompatible API / OpenRouter
+
+`llm_api` (`nxml.llm:LlmApi`) spricht jede OpenAI-kompatible API nur mit `requests`, ohne das `openai`-Paket: OpenAI, [OpenRouter](https://openrouter.ai), Groq, Mistral, DeepSeek, Together, Ollama, LM Studio, vLLM.
+
+```
+openrouter: nxml.llm:LlmApi(type="openrouter", provider="openrouter", model="openai/gpt-4o-mini")
+gpt: nxml.llm:LlmApi(type="gpt", model="gpt-4o", key="sk-...")
+local: nxml.llm:LlmApi(type="local", url="http://localhost:8000/v1", model="qwen3")
+```
+
+Parameter: `type`, `model`, `key`, `url`, `provider`, `embedding_model`, `timeout`, `retries` (bei 429/5xx mit Retry-After), `min_interval` (Mindestabstand zwischen Anfragen), `temperature`, `max_tokens`, `app_name`/`app_url` (OpenRouter `X-Title`/`HTTP-Referer`), `headers`.
+Sonst aus der Umgebung: `LLMAPI_PROVIDER`, `LLMAPI_URL`, `LLMAPI_KEY` (sonst der Key des Anbieters, z.B. `OPENROUTER_API_KEY`, `OPENAI_API_KEY`), `LLMAPI_MODEL`, `LLMAPI_EMBEDDING_MODEL`.
+
+Jobs (`op=...`):
+
+ - `chat`: `messages` oder `prompt`, `system`, `image`/`images` (Base64, URL oder Pfad), `temperature`, `max_tokens`, `top_p`, `stop`, `seed`, Penalties, `response_format` (`json`, JSON-Schema oder dict, Ergebnis zusätzlich geparst in `json`), `reasoning` (`low`/`medium`/`high`), `tools`/`tool_choice` (Ergebnis `tool_calls`), `extra` (dict für den Request); bei OpenRouter auch `models` (Fallback-Liste), `provider` (Routing), `transforms`, `plugins`. Liefert `response`, `reasoning`, `model`, `usage`, `cost`, `id`.
+ - `tool_runners`: Liste von Runner-Typen (oder `typ.op`), deren Signaturen als Tools ans Modell gehen; Aufrufe werden als Jobs ausgeführt (höchstens `max_tool_rounds`, Standard 5), Ergebnisse in `tool_results`.
+ - `completion`, `embed` (`input`, `dimensions`), `models` (Kontext, Preise pro 1M Tokens, Vision/Tools/Reasoning, `kind`, `search`), `status` (Zähler für Tokens und Kosten, ohne Key)
+ - `transcribe` (Audio zu Text), `speech` (Text zu Sprache), `image` (Bildgenerierung), `moderate`: soweit der Anbieter sie hat, z.B. OpenAI
+ - nur OpenRouter: `key` (Limit, Verbrauch), `credits`, `generation` (Statistik per `id`)
+
+`prompt`/`cprompt` wie bei den anderen LLM-Runnern, damit funktionieren `llmqueue`, `rag` (`op=chat`, `op=embed`) und `order_extract`.
+UI unter `/pysys/runner?type=llm_api`: Status (Key, Zähler, OpenRouter-Guthaben), Modelle (Suche, Filter Vision/Tools/kostenlos, Preise), Chat (wie LM Studio, plus JSON, Reasoning, Tool-Runner), Embeddings, Queue.
+
+`gptllm` (`nxml.llm:OpenAiLLM`) nutzt dieselbe Klasse mit `OPENAI_MODEL`, `OPENAI_KEY`, `OPENAI_BASEURL` und `temperature=0`, das `openai`-Paket ist nicht mehr nötig.
+
 ## opencode-Agent
 
 `opencode` (`nxml.agents:OpenCodeAgent`) startet einen [opencode-Server](https://opencode.ai/docs/server/) (`opencode serve`) im Projektverzeichnis und nutzt dessen HTTP-API.
