@@ -21,6 +21,7 @@ from nwebclient import base as b
 from nwebclient import dev as d
 
 from nxml.video.clip import VideoFrames
+from nxml.webui import COPY_CSS
 
 
 class VideoOcr(r.BaseJobExecutor):
@@ -482,7 +483,7 @@ class VideoOcr(r.BaseJobExecutor):
             'routes': {name: self.route(name) for name in ['upload', 'frame', 'crop', 'export']},
             'runners': self.available_runners()
         }
-        p(f'<style>{VIDEO_OCR_CSS}</style>')
+        p(f'<style>{VIDEO_OCR_CSS}{COPY_CSS}</style>')
         p(VIDEO_OCR_HTML)
         # Block statt globaler Konstante: die UI v2 führt die Skripte bei jedem Öffnen erneut aus
         cfg_json = json.dumps(cfg).replace('</', '<\\/')
@@ -588,7 +589,7 @@ VIDEO_OCR_HTML = """
     <div class="vo-msg" id="vo-msg3"></div>
     <div class="vo-row" id="vo-exports" style="display: none">Export:
       <a id="vo-csv" href="#">CSV</a> <a id="vo-csv-de" href="#">CSV (Excel, ;)</a> <a id="vo-json" href="#">JSON</a>
-      <button id="vo-copy">Werte kopieren</button></div>
+      <button id="vo-copy" class="nx-copy">Werte kopieren</button></div>
     <table class="vo-table" id="vo-table" style="display: none">
       <thead><tr><th>#</th><th>Zeit</th><th>Sekunden</th><th>Wert</th><th>Text</th><th>Konfidenz</th>
         <th>Ausschnitt</th></tr></thead>

@@ -5,6 +5,19 @@
 #
 import json
 
+from nwebclient import web as w
+
+# Kopieren-Symbol aus dem static-Repo (img/copy.svg). Buttons mit class="nx-copy" bekommen es per ::before,
+# es bleibt also erhalten, wenn ein Skript den Button-Text ändert (z.B. "Kopiert"). nx-copy-only: nur das Symbol.
+COPY_ICON = getattr(w.Img, 'COPY', '/static/img/copy.svg')
+COPY_CSS = """
+.nx-copy::before { content: ''; display: inline-block; width: 1em; height: 1em; margin-right: .35em;
+  vertical-align: -0.15em; background: url('%s') no-repeat center / contain; }
+.nx-copy.nx-copy-only::before { margin-right: 0; }
+.nx-copy.nx-copy-only { border: none; background: none; cursor: pointer; padding: 2px 4px; opacity: .7; }
+.nx-copy.nx-copy-only:hover { opacity: 1; }
+""" % COPY_ICON
+
 RUNNER_NAV_JS = r"""
 (function() {
   // UI v2 (/pysys/ui): Seiten des Runners im Inhaltsbereich laden, sonst normale Links

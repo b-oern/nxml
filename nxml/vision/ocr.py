@@ -42,6 +42,7 @@ from nwebclient.runner import TAG
 from nwebclient import dev as d
 
 from nxml.system import select_device
+from nxml.webui import COPY_CSS
 
 
 PROMPT = """Du siehst das Foto eines Kassenbons. Lies alle gekauften Artikel aus.
@@ -413,7 +414,7 @@ function deepseek_ocr_on_result(data) {
   btn('Text kopieren', 'Erkannten Text (ohne Grounding-Tags) in die Zwischenablage kopieren', (e) => {
     navigator.clipboard.writeText(text).then(() => { e.target.textContent = 'Kopiert ✔';
       setTimeout(() => { e.target.textContent = 'Text kopieren'; }, 1500); });
-  });
+  }).classList.add('nx-copy');
   if ($json) btn('JSON', 'Vollständige Antwort des Runners (inkl. raw mit Grounding-Tags) ein-/ausblenden',
                  () => { $json.style.display = $json.style.display === 'none' ? '' : 'none'; });
   root.appendChild(bar);
@@ -1177,7 +1178,7 @@ class DeepSeekOcr(r.ImageExecutor):
         """ Status der Installation (venv, uv, vLLM, Modell, Server) mit Log und Aktionen, darunter das Bildformular """
         cfg = {'type': self.type, 'status': self.status()}
         # CSS im Inhalt statt über css()/Page.style(): das landet nur im <head>, die UI v2 übernimmt nur den Inhalt
-        p('<style>' + DEEPSEEK_UI_CSS + DEEPSEEK_RESULT_CSS + '</style>')
+        p('<style>' + DEEPSEEK_UI_CSS + DEEPSEEK_RESULT_CSS + COPY_CSS + '</style>')
         p(DEEPSEEK_UI_HTML)
         # Block statt globaler Konstante: die UI v2 führt Skripte bei jedem Öffnen erneut aus
         p('<script>{ const DS_CFG = ' + json.dumps(cfg).replace('</', '<\\/') + ';\n' + DEEPSEEK_UI_JS + '\n}</script>')

@@ -47,6 +47,8 @@ from nwebclient import util as u
 from nwebclient import base as b
 from nwebclient import dev as d
 
+from nxml.webui import COPY_CSS
+
 try:
     import numpy as np
     import cv2
@@ -1821,20 +1823,20 @@ class SlamRunner(r.BaseJobExecutor):
             'work_dir': self.work_dir,
             'pointcloud': self.pointcloud_page()
         }
-        p(f'<style>{SLAM_CSS}</style>')
+        p(f'<style>{SLAM_CSS}{COPY_CSS}</style>')
         p(SLAM_HTML)
         self.script(p, 'SLAM_CFG', cfg, SLAM_JS)
 
     def part_drive(self, p: b.Page, params={}):
         self.part_nav(p, 'drive')
-        p(f'<style>{SLAM_CSS}{DRIVE_CSS}</style>')
+        p(f'<style>{SLAM_CSS}{DRIVE_CSS}{COPY_CSS}</style>')
         p(DRIVE_HTML)
         self.script(p, 'DRIVE_CFG', {'type': self.type, 'drive': self.drive, 'settings': self.dispatcher_link('settings'),
                                      'session': str(params.get('session', ''))}, DRIVE_JS)
 
     def part_settings(self, p: b.Page, params={}):
         self.part_nav(p, 'settings')
-        p(f'<style>{SLAM_CSS}</style>')
+        p(f'<style>{SLAM_CSS}{COPY_CSS}</style>')
         p(SETTINGS_HTML)
         self.script(p, 'SET_CFG', {'type': self.type}, SETTINGS_JS)
 
@@ -1899,7 +1901,7 @@ SLAM_HTML = """
       <div class="slam-row"><code id="slam-qr-text" style="word-break: break-all; font-size: .85em"></code></div>
       <div class="slam-legend" id="slam-qr-hint"></div>
       <div class="slam-row" style="justify-content: flex-end">
-        <button id="slam-qr-copy">Link kopieren</button><button id="slam-qr-close">Schließen</button></div>
+        <button id="slam-qr-copy" class="nx-copy">Link kopieren</button><button id="slam-qr-close">Schließen</button></div>
     </dialog>
     <div class="slam-row">
       <label>Video</label><input type="file" id="slam-file" accept="video/*" /><button id="slam-upload">Hochladen</button>

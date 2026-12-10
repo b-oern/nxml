@@ -22,6 +22,7 @@ from nwebclient.dev import Param, PStr
 
 from nxml import nlp
 from nxml.store import NwebTable, nweb_store_of, parse_tags
+from nxml.webui import COPY_CSS
 
 
 class BaseLLM(r.BaseJobExecutor):
@@ -254,7 +255,7 @@ class LMStudioUiMixin:
         cfg = self.lmstudio_cfg()
         remote = '<div class="lms-msg" id="lms-remote"></div>' if cfg.get('remote') else ''
         cfg = json.dumps(cfg).replace('</', '<\\/')
-        p(f'<style>{LMSTUDIO_CSS}</style>')
+        p(f'<style>{LMSTUDIO_CSS}{COPY_CSS}</style>')
         p(f'<div class="lms">{remote}{html}</div>')
         # eigener Scope, damit $ nicht jQuery überdeckt
         p(f'<script>(function() {{\nconst LMS = {cfg};\n{LMSTUDIO_JS}\n{js}\n}})();</script>')
@@ -934,11 +935,11 @@ LMSTUDIO_CHAT_JS = r"""
     if (role === 'assistant') {
       // Kopieren rechts neben der Antwort, ohne Reasoning
       div.innerHTML = '<span class="lms-role">' + esc(role) + '</span><div class="lms-m-row"><div class="lms-m-body">' +
-        (extra || '') + esc(text) + '</div><button type="button" class="lms-copy" title="Antwort kopieren">Kopieren</button></div>';
+        (extra || '') + esc(text) + '</div><button type="button" class="lms-copy nx-copy nx-copy-only" title="Antwort kopieren"></button></div>';
       const btn = div.querySelector('.lms-copy');
       btn.addEventListener('click', () => copyText(text).then(() => {
-        btn.textContent = 'Kopiert';
-        setTimeout(() => { btn.textContent = 'Kopieren'; }, 1500);
+        btn.textContent = '✓';
+        setTimeout(() => { btn.textContent = ''; }, 1500);
       }, () => { btn.textContent = 'Fehler'; }));
     } else {
       div.innerHTML = '<span class="lms-role">' + esc(role) + '</span>' + (extra || '') + esc(text);
@@ -994,7 +995,7 @@ LMSTUDIO_EMBED_HTML = """
 <div class="lms-row"><label for="lms-model">Modell</label><select id="lms-model"></select></div>
 <textarea id="lms-input" rows="6" placeholder="Ein Text pro Zeile"></textarea>
 <div class="lms-row"><button id="lms-embed">Embeddings berechnen</button>
-  <button id="lms-copy" disabled>JSON kopieren</button></div>
+  <button id="lms-copy" class="nx-copy" disabled>JSON kopieren</button></div>
 <div class="lms-msg" id="lms-msg"></div>
 <div id="lms-sim"></div>
 <pre id="lms-vectors"></pre>
@@ -1828,7 +1829,7 @@ class LlmApi(BaseLLM):
         p.nav(*[(title, self.link(page)) for page, title in self.PAGES], active=self.link(name))
         cfg = {'type': self.type, 'url': self.url, 'model': self.model, 'embedding_model': self.embedding_model}
         cfg = json.dumps(cfg).replace('</', '<\\/')
-        p(f'<style>{LMSTUDIO_CSS}</style>')
+        p(f'<style>{LMSTUDIO_CSS}{COPY_CSS}</style>')
         p(f'<div class="lms">{html}</div>')
         p(f'<script>(function() {{\nconst LMS = {cfg};\n{LMSTUDIO_JS}\n{js}\n}})();</script>')
 

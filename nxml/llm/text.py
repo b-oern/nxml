@@ -20,8 +20,8 @@
 #         prompt: Formuliere den Text umgangssprachlich
 #         tags: ["Stil"]             # optional, Reiter (ohne tags: Sonstige)
 #
-# Die Einstellungen stehen in args[ops_key] (Standard: args[type]). Die Einstellungsseite erzeugt args neu und liest
-# sie erneut ein.
+# Die Einstellungen stehen in args[ops_key] (Standard: args[type]). Der Button "Config neu laden" auf der
+# Einstellungsseite (op reload_settings) erzeugt ein neues Args-Objekt und liest sie erneut ein.
 #
 import difflib
 import json
@@ -37,6 +37,7 @@ from nwebclient import util as u
 
 from nxml.llm import remove_think
 from nxml.store import NwebTable, nweb_store_of, parse_tags
+from nxml.webui import COPY_CSS
 
 
 def to_bool(value, default=False) -> bool:
@@ -181,14 +182,79 @@ class TextOperationsBase(r.BaseJobExecutor):
     # --- Web ------------------------------------------------------------------------------------
 
     def nav(self, p: b.Page, active):
-        p.nav(("Texte", self.link(self.part_index)), ("Einstellungen", self.link(self.part_settings)),
-              active=self.link(active))
+        p.nav(("Texte", self.link(self.part_index)), ("Ausführen", self.link(self.part_exec)),
+              ("Einstellungen", self.link(self.part_settings)), active=self.link(active))
+
+    def runners(self) -> list:
+        """ geladene Runner des Dispatchers (ohne Dispatcher nur dieser) """
+        root = self.getRoot()
+        if root is None or root is self:
+            return [self]
+        loaded = getattr(root, 'loaded', None)
+        try:
+            return list(loaded()) if callable(loaded) else list(root)
+        except Exception:
+            return [self]
+
+    @staticmethod
+    def scalar(value) -> bool:
+        return isinstance(value, (str, int, float, bool))
+
+    def text_signature(self, runner, sig) -> dict:
+        """ Signatur als dict für die Exec-Seite, None wenn sie keinen freien str-Parameter hat """
+        params = [x for x in sig if x.name not in ('type', 'op')]
+        free = [x for x in params if not x.has_default_value()]
+        text_params = [x.name for x in free if str(x.type).lower() in ('str', 'string')]
+        if not text_params:
+            return None
+        named = isinstance(sig.name, str) and sig.name != ''
+        fixed = {}
+        for x in params:
+            if not x.has_default_value() or not self.scalar(x.default_value):
+                continue
+            base_param = next((y for y in sig.base if y.name == x.name), None) if sig.base is not None else None
+            if not named or (sig.base is not None and (base_param is None or
+                                                        base_param.default_value != x.default_value)):
+                fixed[x.name] = x.default_value  # unbenannte Signaturen und vorbelegte Werte abgeleiteter
+        if named:
+            fixed['op'] = sig.name
+        prefer = next((n for n in ('text', 'prompt', 'value', 'content') if n in text_params), text_params[0])
+        return {'runner': runner.type, 'label': sig.label(), 'description': sig.description or '',
+                'text_params': text_params, 'text_param': prefer, 'fixed': fixed,
+                'free': [{'name': x.name, 'type': str(x.type)} for x in free]}
+
+    def text_signatures(self) -> list:
+        res = []
+        for runner in sorted(self.runners(), key=lambda x: str(getattr(x, 'type', ''))):
+            for sig in getattr(runner, 'signatures', None) or []:
+                try:
+                    item = self.text_signature(runner, sig)
+                except Exception as e:
+                    self.debug('Signatur ' + str(sig) + ': ' + str(e))
+                    continue
+                if item is not None:
+                    res.append(item)
+        return res
+
+    def part_exec(self, p: b.Page, params={}):
+        """ Text (aus localStorage, vom exec-Link eines Ergebnisses) mit einer Signatur ausführen, die str erwartet """
+        self.nav(p, self.part_exec)
+        cfg = json.dumps({'sigs': self.text_signatures()}, ensure_ascii=False, default=str).replace('</', '<\\/')
+        p(f'<style>{CSS}</style>')
+        p('<div class="lto"><div class="lto-block">'
+          '<textarea id="lto-exec-text" rows="8" placeholder="Text"></textarea>'
+          '<input type="search" id="lto-exec-filter" placeholder="Signaturen filtern" />'
+          '</div><div id="lto-exec-result"></div><div id="lto-sigs"></div>'
+          '<div class="lto-meta">Nur Signaturen bereits geladener Runner mit einem str-Parameter ohne Standardwert.'
+          '</div></div>')
+        p(f'<script>(function() {{\nconst LTX = {cfg};\n{EXEC_JS}\n}})();</script>')
 
     def part_index(self, p: b.Page, params={}):
         self.nav(p, self.part_index)
-        cfg = json.dumps({'type': self.type, 'queued': self.QUEUED, 'tabs_id': TABS_TPL_ID})
+        cfg = json.dumps({'type': self.type, 'queued': self.QUEUED, 'tabs_id': TABS_TPL_ID,
+                          'exec_url': self.link(self.part_exec)})
         cfg = cfg.replace('</', '<\\/')
-        p(f'<style>{CSS}\n{b.PageTabs.CSS}</style>')
+        p(f'<style>{CSS}\n{COPY_CSS}\n{b.PageTabs.CSS}</style>')
         p('<template id="lto-ops-tpl">')
         self.part_op_buttons(p)
         p('</template>')
@@ -197,6 +263,8 @@ class TextOperationsBase(r.BaseJobExecutor):
         checked = ' checked' if self.highlight_diff else ''
         p('<div class="lto"><div class="lto-block" id="lto-input">'
           '<textarea id="lto-text" rows="10" placeholder="Text"></textarea>'
+          '<div class="lto-tools"><button type="button" id="lto-paste" title="Text aus der Zwischenablage einfügen">'
+          'Einfügen</button></div>'
           '<div class="lto-ops"></div>'
           f'<label><input type="checkbox" id="lto-diff"{checked} /> Änderungen hervorheben</label>'
           '</div><div id="lto-results"></div></div>')
@@ -223,7 +291,10 @@ class TextOperationsBase(r.BaseJobExecutor):
 
     def part_settings(self, p: b.Page, params={}):
         self.nav(p, self.part_settings)
-        cfg = self.reload()
+        cfg = self.config(self.args)
+        p(self.action_btn_parametric('Config neu laden', {'type': self.type, 'op': 'reload_settings'},
+                                     on_success='function() { location.reload(); }',
+                                     hint=f'Neues Args-Objekt erzeugen und args[{self.ops_key}] neu einlesen'))
         p.prop("Konfiguration", f"args[{esc(self.ops_key)}]")
         p.prop("LLM", esc(self.llm))
         self.part_settings_extra(p)
@@ -236,6 +307,14 @@ class TextOperationsBase(r.BaseJobExecutor):
                     f'<td>{esc(", ".join(o["tags"]))}</td></tr>'
         p(html + '</table>')
         p.pre(esc(json.dumps(cfg, indent=2, ensure_ascii=False, default=str)))
+        p('<h3>Referenz (YAML)</h3>')
+        p.pre(esc(self.config_reference()))
+
+    def config_reference(self) -> str:
+        """ Beispiel-Config mit allen Schlüsseln von args[ops_key] """
+        return CONFIG_REF.format(key=self.ops_key, llm=self.default_llm,
+                                 highlight_diff=str(self.default_highlight_diff).lower(),
+                                 tabs_from=self.default_tabs_from)
 
 
 class LlmTextOperations(TextOperationsBase):
@@ -419,6 +498,20 @@ class LlmQueuedOperations(TextOperationsBase):
 
 TABS_TPL_ID = 'lto_tpl'
 
+CONFIG_REF = """{key}:
+  llm: {llm}                   # optional, type des LLM-Runners (Standard: Parameter llm)
+  highlight_diff: {highlight_diff}         # optional, Änderungen zum Original standardmäßig hervorheben
+  tabs_from: {tabs_from}                  # optional, ab so vielen Operationen Buttons in Reitern nach tags
+  post_prompt: Antworte nur mit dem Text, kein ok gerne, hier der überarbeitete Text.   # optional, nach dem Text
+  operations:                    # Liste, alternativ Dict {{Titel: Prompt}}
+    - title: Umgangssprachlich   # Button-Beschriftung (ohne: Anfang des Prompts)
+      prompt: Formuliere den Text umgangssprachlich
+      tags: [Stil]               # optional, Reiter (ohne tags: Sonstige)
+    - title: Kürzen
+      prompt: Kürze den Text auf das Wesentliche
+      tags: [Länge]
+"""
+
 CSS = """
 .lto textarea { width: 100%; box-sizing: border-box; }
 .lto-block { border: 1px solid #ccc; border-radius: 6px; padding: 8px; margin: 8px 0; }
@@ -430,6 +523,100 @@ CSS = """
 .lto-ops .page_tabs { margin-top: 4px; }
 .lto-error { color: #b00; }
 .lto-wait { color: #888; font-style: italic; }
+#lto-results .lto-block { position: relative; }
+#lto-results .lto-meta { padding-right: 32px; }
+.lto-copy { position: absolute; top: 6px; right: 6px; font-size: 1.1em; }
+.lto-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; }
+.lto-exec { font-size: 0.8em; color: #888; }
+.lto-sig { border-top: 1px solid #eee; padding: 6px 0; }
+.lto-sig .lto-meta { margin: 2px 0; }
+.lto-sig input, .lto-sig select { margin: 2px 6px 2px 0; }
+#lto-exec-filter { width: 100%; box-sizing: border-box; margin-top: 6px; }
+"""
+
+EXEC_JS = r"""
+const $ = (id) => document.getElementById(id);
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function post(data) {
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries(data)) body.append(k, v);
+  return fetch(location.protocol + '//' + location.host + '/', { method: 'POST', body: body }).then((r) => r.json());
+}
+const textArea = $('lto-exec-text');
+textArea.value = localStorage.getItem('lto_exec_text') || '';
+textArea.oninput = () => localStorage.setItem('lto_exec_text', textArea.value);
+function showResult(sig, res) {
+  const out = $('lto-exec-result');
+  out.innerHTML = '';
+  const block = el('div', 'lto-block');
+  block.appendChild(el('div', 'lto-meta', sig.runner + ' · ' + sig.label));
+  const main = res && ['response', 'value', 'text', 'result'].map((k) => res[k]).find((v) => typeof v === 'string');
+  if (res && res.success === false) block.appendChild(el('div', 'lto-text lto-error', res.message || 'Fehler'));
+  else if (main) block.appendChild(el('div', 'lto-text', main));
+  const pre = el('pre', '', JSON.stringify(res, null, 2));
+  block.appendChild(pre);
+  out.appendChild(block);
+  out.scrollIntoView({ behavior: 'smooth' });
+}
+function row(sig) {
+  const r = el('div', 'lto-sig');
+  r.dataset.search = (sig.runner + ' ' + sig.label + ' ' + sig.description).toLowerCase();
+  const head = el('div');
+  head.appendChild(el('b', '', sig.label));
+  head.appendChild(document.createTextNode(' · ' + sig.runner));
+  r.appendChild(head);
+  if (sig.description) r.appendChild(el('div', 'lto-meta', sig.description));
+  const form = el('div');
+  let target = sig.text_param;
+  if (sig.text_params.length > 1) {
+    const sel = el('select');
+    sel.title = 'Parameter für den Text';
+    sig.text_params.forEach((n) => { const o = el('option', '', 'Text → ' + n); o.value = n; sel.appendChild(o); });
+    sel.value = target;
+    sel.onchange = () => { target = sel.value; inputs(); };
+    form.appendChild(sel);
+  }
+  const fields = el('span');
+  form.appendChild(fields);
+  const values = {};
+  function inputs() {
+    fields.innerHTML = '';
+    sig.free.filter((x) => x.name !== target).forEach((x) => {
+      const i = el('input');
+      i.placeholder = x.name + ': ' + x.type;
+      i.value = values[x.name] || '';
+      i.oninput = () => values[x.name] = i.value;
+      fields.appendChild(i);
+    });
+  }
+  inputs();
+  const btn = el('button', '', 'Ausführen');
+  btn.type = 'button';
+  btn.onclick = () => {
+    const data = Object.assign({ type: sig.runner }, sig.fixed);
+    for (const x of sig.free) if (x.name !== target && values[x.name]) data[x.name] = values[x.name];
+    data[target] = textArea.value;
+    btn.disabled = true;
+    post(data).then((res) => showResult(sig, res))
+      .catch((e) => showResult(sig, { success: false, message: String(e) }))
+      .finally(() => btn.disabled = false);
+  };
+  form.appendChild(btn);
+  r.appendChild(form);
+  return r;
+}
+const list = $('lto-sigs');
+LTX.sigs.forEach((sig) => list.appendChild(row(sig)));
+if (!LTX.sigs.length) list.appendChild(el('div', 'lto-meta', 'Keine passenden Signaturen gefunden.'));
+$('lto-exec-filter').oninput = (e) => {
+  const q = e.target.value.toLowerCase();
+  list.querySelectorAll('.lto-sig').forEach((r) => r.style.display = r.dataset.search.includes(q) ? '' : 'none');
+};
 """
 
 JS = r"""
@@ -463,7 +650,7 @@ function opButtons(container, getText, parent) {
   container.appendChild(frag);
 }
 function copy(text, btn) {
-  const done = () => { btn.textContent = 'Kopiert'; setTimeout(() => btn.textContent = 'Kopieren', 1200); };
+  const done = () => { btn.textContent = '✓'; setTimeout(() => btn.textContent = '', 1200); };
   if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done); return; }
   const t = el('textarea'); t.value = text; document.body.appendChild(t); t.select();
   document.execCommand('copy'); t.remove(); done();
@@ -478,20 +665,29 @@ function fill(block, item) {
     const view = el('div', 'lto-text');
     if ($('lto-diff').checked && item.diff_html) view.innerHTML = item.diff_html; else view.textContent = text;
     block.appendChild(view);
-    const tools = el('div', 'lto-tools');
-    const cp = el('button', '', 'Kopieren');
+    const cp = el('button', 'lto-copy nx-copy nx-copy-only');
+    cp.type = 'button'; cp.title = 'Kopieren';
     cp.onclick = () => copy(text, cp);
-    tools.appendChild(cp);
+    block.appendChild(cp);
+    const tools = el('div', 'lto-tools');
     const ops = el('div', 'lto-ops');
     opButtons(ops, () => text, item.guid || '');
     tools.appendChild(ops);
     block.appendChild(tools);
   }
+  const foot = el('div', 'lto-foot');
+  if (item.status !== 'error') {
+    const ex = el('a', 'lto-exec', 'exec');
+    ex.href = LTO.exec_url; ex.target = '_blank'; ex.title = 'Text mit einer Signatur ausführen';
+    ex.onclick = () => localStorage.setItem('lto_exec_text', item.response || '');
+    foot.appendChild(ex);
+  }
   if (LTO.queued && item.guid) {
     const del = el('button', '', 'Löschen');
     del.onclick = () => post({ op: 'delete', guid: item.guid }).then(() => { block.remove(); delete blocks[item.guid]; });
-    block.appendChild(del);
+    foot.appendChild(del);
   }
+  if (foot.childNodes.length) block.appendChild(foot);
 }
 function show(item, append) {
   let block = item.guid ? blocks[item.guid] : null;
@@ -522,7 +718,17 @@ function run(title, text, btn, parent) {
     .catch((e) => show({ operation: title, status: 'error', message: String(e) }))
     .finally(() => { btn.disabled = false; btn.textContent = label; });
 }
-$('lto-diff').onchange = () => document.querySelectorAll('#lto-results .lto-block').forEach((b) => b.item && fill(b, b.item));
+$('lto-paste').onclick = () => {
+  const t = $('lto-text'), btn = $('lto-paste');
+  const hint = (msg) => { btn.textContent = msg; setTimeout(() => btn.textContent = 'Einfügen', 2000); };
+  if (!navigator.clipboard || !navigator.clipboard.readText || !window.isSecureContext) {
+    t.focus(); t.select(); hint('Strg+V drücken'); return;
+  }
+  navigator.clipboard.readText()
+    .then((text) => { t.value = text; t.focus(); hint('Eingefügt'); })
+    .catch(() => { t.focus(); t.select(); hint('Strg+V drücken'); });
+};
+$('lto-diff').onchange =() => document.querySelectorAll('#lto-results .lto-block').forEach((b) => b.item && fill(b, b.item));
 opButtons(document.querySelector('#lto-input .lto-ops'), () => $('lto-text').value, '');
 if (LTO.queued) refresh();
 """

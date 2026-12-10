@@ -25,6 +25,8 @@ from nwebclient import runner as r
 from nwebclient import base as b
 from nwebclient import dev as d
 
+from nxml.webui import COPY_CSS
+
 
 # Erweiterungen: Eingabe (Alias) -> alle Begriffe, die dazu gehören (Regex, englisch + deutsch)
 EXPANSIONS = {
@@ -855,7 +857,7 @@ class PromptEditor(r.BaseJobExecutor):
         return super().execute(data)
 
     def part_index(self, p: b.Page, params={}):
-        p('<style>' + PAGE_CSS + '</style>')
+        p('<style>' + PAGE_CSS + COPY_CSS + '</style>')
         groups = [dict(key=k, label=g['label'], alias=g['aliases'][0],
                        terms=', '.join(re.sub(r"\(\?:|\)|\[\\s-\]\??|\\s\+|\?|\\d|\{[\d,]+\}", lambda m: ' ' if 's' in m.group(0) else '', t)
                                        .replace('|', '/') for t in g['terms'][:10]))
@@ -947,8 +949,8 @@ PAGE_HTML = r"""
       </div>
       <div id="pe-out" class="pe-out" aria-live="polite"></div>
       <div class="pe-row">
-        <button class="pe-btn pe-primary" id="pe-copy" data-tip="Kopiert den bereinigten Prompt (ohne Markierungen) in die Zwischenablage — Strg+Enter">Kopieren</button>
-        <button class="pe-btn" id="pe-copy-orig" data-tip="Kopiert den unveränderten Original-Prompt">Original kopieren</button>
+        <button class="pe-btn pe-primary nx-copy" id="pe-copy" data-tip="Kopiert den bereinigten Prompt (ohne Markierungen) in die Zwischenablage — Strg+Enter">Kopieren</button>
+        <button class="pe-btn nx-copy" id="pe-copy-orig" data-tip="Kopiert den unveränderten Original-Prompt">Original kopieren</button>
         <button class="pe-btn" id="pe-apply" data-tip="Übernimmt das Ergebnis als neuen Prompt und leert die Änderungen — für weitere Runden">Als Prompt übernehmen</button>
         <label style="font-size:13px" data-tip="Entfernt alles in spitzen Klammern automatisch, z.B. LoRA-Aufrufe <lora:name:0.8>, <hypernet:…>, Embeddings. Gilt zusätzlich zu den Änderungen."><input type="checkbox" id="pe-angle"> &lt;…&gt; (LoRA) entfernen</label>
         <label style="font-size:13px;margin-left:auto" data-tip="Aus: nur das Ergebnis anzeigen, ohne entfernte Teile"><input type="checkbox" id="pe-diff" checked> Änderungen zeigen</label>
