@@ -3,7 +3,7 @@ import re
 
 import requests
 import json
-import docker
+
 import time
 import base64
 import threading
@@ -83,53 +83,6 @@ class BaseLLM(r.BaseJobExecutor):
         p.pre('', id='result')
 
 
-class OpenAiLLM(BaseLLM):
-    """
-    Schickt Prompts an die OpenAI-API oder einen kompatiblen Endpunkt (OPENAI_BASEURL).
-    """
-
-    MODULES = ['openai']
-
-    MODELS = ['gpt-4o', 'gpt-4o-mini', 'gpt-4']
-
-    def __init__(self, api_key=None, args: u.Args = None):
-        super().__init__('gptllm')
-        self.last_request = 0
-        self.define_vars('model', 'last_request', 'base_url')
-        if args is None:
-            args = u.Args()
-        self.model = args.get('OPENAI_MODEL', 'gpt-4o')
-        self.key = args.get('OPENAI_KEY')
-        self.base_url = args.get('OPENAI_BASEURL', None)
-
-    def prompt(self, prompt, data):
-        self.last_request = time.time()
-        from openai import OpenAI
-        if self.base_url is None:
-            client = OpenAI(api_key=self.key)
-        else:
-            client = OpenAI(api_key=self.key, base_url=self.base_url)
-
-        # messages = []
-        # system_content = '''You are a marketing assistant called MarkBot.
-        # You only respond to greetings and marketing-related questions.
-        # For any other question you must answer "I'm not suitable for this type of tasks.".'''
-        # messages.append({"role": "system", "content": system_content})
-        # prompt_text = 'Hi, How can i improve my sellings of cakes?'
-        # messages.append({"role": "user", "content": prompt_text})
-        # wirft openai.error.RateLimitError: You exceeded your current quota, please check your plan and billing details.
-        completion = client.chat.completions.create(
-            model=self.model,  # alt gpt-4o-mini
-            messages=[
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0
-        )
-        resp = completion.choices[0].message.content
-        #resp = str(completion)
-        return self.success('ok', response=resp)
-
-
 class RLLM(BaseLLM):
     """
       nxml.llm:RLLM
@@ -191,6 +144,7 @@ class OLLamaDockerd(BaseLLM):
         super().__init__(type)
         self.model = model
         self.define_vars('model')
+        import docker
         self.docker = docker.from_env()
         self.inner = OLLama()
         if self.exists():
@@ -707,6 +661,9 @@ LMSTUDIO_CSS = """
 .lms-m .lms-role { font-size: 80%; opacity: .7; display: block; }
 .lms-m details { font-size: 90%; opacity: .8; }
 .lms-m img { max-height: 120px; display: block; }
+.lms-m-row { display: flex; gap: 8px; align-items: flex-start; }
+.lms-m-body { flex: 1; min-width: 0; }
+.lms-copy { flex: none; font-size: 80%; cursor: pointer; }
 .lms pre { white-space: pre-wrap; max-height: 400px; overflow: auto; }
 .lms-progress { height: 10px; background: #8884; border-radius: 5px; overflow: hidden; max-width: 500px; }
 .lms-progress div { height: 100%; width: 0; background: #2a7; transition: width .2s; }
@@ -956,10 +913,36 @@ LMSTUDIO_CHAT_JS = r"""
   let history = [];
   fillModels($('lms-model'), 'llm', LMS.model);
   const mode = () => document.querySelector('[name=lms-mode]:checked').value;
+  // navigator.clipboard nur bei https/localhost, sonst über eine Textarea
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise((ok, fail) => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const done = document.execCommand('copy');
+      ta.remove();
+      done ? ok() : fail();
+    });
+  }
   function add(role, text, extra) {
     const div = document.createElement('div');
     div.className = 'lms-m ' + role;
-    div.innerHTML = '<span class="lms-role">' + esc(role) + '</span>' + (extra || '') + esc(text);
+    if (role === 'assistant') {
+      // Kopieren rechts neben der Antwort, ohne Reasoning
+      div.innerHTML = '<span class="lms-role">' + esc(role) + '</span><div class="lms-m-row"><div class="lms-m-body">' +
+        (extra || '') + esc(text) + '</div><button type="button" class="lms-copy" title="Antwort kopieren">Kopieren</button></div>';
+      const btn = div.querySelector('.lms-copy');
+      btn.addEventListener('click', () => copyText(text).then(() => {
+        btn.textContent = 'Kopiert';
+        setTimeout(() => { btn.textContent = 'Kopieren'; }, 1500);
+      }, () => { btn.textContent = 'Fehler'; }));
+    } else {
+      div.innerHTML = '<span class="lms-role">' + esc(role) + '</span>' + (extra || '') + esc(text);
+    }
     $('lms-chat').appendChild(div);
     $('lms-chat').scrollTop = $('lms-chat').scrollHeight;
     return div;
@@ -1052,6 +1035,967 @@ LMSTUDIO_EMBED_JS = r"""
   });
   $('lms-copy').addEventListener('click', () => navigator.clipboard.writeText(JSON.stringify(last))
     .then(() => msg('lms-msg', 'Kopiert')));
+})();
+"""
+
+
+# -- OpenAI-kompatible API ohne openai-Paket --------------------------------------------------------------
+#
+#     llm_api: nxml.llm:LlmApi                                    # Anbieter aus LLMAPI_PROVIDER, Standard openai
+#     openrouter: nxml.llm:LlmApi(type="openrouter", provider="openrouter", model="openai/gpt-4o-mini")
+#     gpt: nxml.llm:LlmApi(type="gpt", model="gpt-4o", key="sk-...")
+#     local: nxml.llm:LlmApi(type="local", url="http://localhost:8000/v1", model="qwen3")
+#
+#     {"type": "llm_api", "op": "chat", "prompt": "Liste drei Farben", "response_format": "json"}
+#     {"type": "llm_api", "op": "chat", "prompt": "Wie viele Dokumente zu X?", "tool_runners": ["rag"]}
+
+
+class LlmApiError(Exception):
+
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+# Anbieter: Basis-URL und Umgebungsvariablen für den API-Key
+LLMAPI_PROVIDERS = {
+    'openai': ('https://api.openai.com/v1', ['OPENAI_API_KEY', 'OPENAI_KEY']),
+    'openrouter': ('https://openrouter.ai/api/v1', ['OPENROUTER_API_KEY', 'OPENROUTER_KEY']),
+    'groq': ('https://api.groq.com/openai/v1', ['GROQ_API_KEY']),
+    'mistral': ('https://api.mistral.ai/v1', ['MISTRAL_API_KEY']),
+    'deepseek': ('https://api.deepseek.com/v1', ['DEEPSEEK_API_KEY']),
+    'together': ('https://api.together.xyz/v1', ['TOGETHER_API_KEY']),
+    'ollama': ('http://localhost:11434/v1', []),
+    'lmstudio': ('http://localhost:1234/v1', []),
+    'vllm': ('http://localhost:8000/v1', ['VLLM_API_KEY']),
+}
+
+# Parameter, die unverändert an /chat/completions gehen
+LLMAPI_CHAT_PARAMS = {'top_p': float, 'frequency_penalty': float, 'presence_penalty': float, 'seed': int, 'n': int,
+               'top_k': int, 'min_p': float, 'repetition_penalty': float, 'logprobs': bool, 'top_logprobs': int,
+               'parallel_tool_calls': bool, 'user': str}
+
+LLMAPI_RETRY_STATUS = (408, 409, 429, 500, 502, 503, 504)
+
+LLMAPI_JSON_TYPES = {'int': 'integer', 'integer': 'integer', 'float': 'number', 'double': 'number', 'number': 'number',
+              'bool': 'boolean', 'boolean': 'boolean', 'list': 'array', 'dict': 'object'}
+
+
+class LlmApi(BaseLLM):
+    """
+    LLM über eine OpenAI-kompatible API (nur requests, ohne openai-Paket), auch OpenRouter.
+
+    Chat mit Verlauf, Systemprompt, Bildern, JSON-Modus/JSON-Schema, Function Calling (auch mit anderen Runnern
+    als Tools), Reasoning, Completion, Embeddings, Modellliste mit Preisen, Audio (Transkription, Sprache),
+    Bildgenerierung, Moderation, OpenRouter-Key/Guthaben und Generierungsstatistik.
+    Wiederholt bei 429/5xx mit Backoff (Retry-After), zählt Tokens und Kosten.
+
+    UI: Status -> Modelle -> Chat -> Embeddings -> Queue
+
+    Konfiguration (Parameter vor Umgebung): LLMAPI_PROVIDER, LLMAPI_URL, LLMAPI_KEY (sonst z.B. OPENROUTER_API_KEY),
+    LLMAPI_MODEL, LLMAPI_EMBEDDING_MODEL
+    """
+
+    TAGS = ['llm']
+
+    def __init__(self, type='llm_api', model=None, key=None, url=None, provider=None, embedding_model=None,
+                 timeout=600, retries=3, min_interval=0.0, temperature=None, max_tokens=0, app_name='nxml',
+                 app_url='https://bsnx.net', headers=None, args: u.Args = None):
+        """
+            :param model: Standard-Modell (bei OpenRouter z.B. openai/gpt-4o-mini)
+            :param key: API-Key, sonst LLMAPI_KEY oder der Key des Anbieters (z.B. OPENROUTER_API_KEY)
+            :param url: Basis-URL inkl. /v1, sonst LLMAPI_URL oder die URL des Anbieters
+            :param provider: openai, openrouter, groq, mistral, deepseek, together, ollama, lmstudio, vllm
+            :param retries: Wiederholungen bei 429/5xx und Verbindungsfehlern
+            :param min_interval: Mindestabstand zwischen zwei Anfragen in Sekunden
+            :param temperature: Standard-temperature, None: Standard des Modells
+            :param app_name: X-Title für OpenRouter
+            :param headers: zusätzliche HTTP-Header (dict oder JSON)
+        """
+        super().__init__(type)
+        if args is None:
+            args = u.Args()
+        self.provider = (provider or args.get('LLMAPI_PROVIDER', '') or '').lower()
+        if not self.provider:
+            self.provider = self.detect_provider(url or args.get('LLMAPI_URL', ''))
+        default_url, key_vars = LLMAPI_PROVIDERS.get(self.provider, ('', []))
+        self.url = (url or args.get('LLMAPI_URL', '') or default_url).rstrip('/')
+        if not self.url:
+            raise ValueError(f'Unbekannter provider {self.provider!r} und keine url')
+        self.key = key or args.get('LLMAPI_KEY', None)
+        for var in key_vars:
+            if not self.key:
+                self.key = args.get(var, None)
+        self.model = model or args.get('LLMAPI_MODEL', '') or ''
+        self.embedding_model = embedding_model or args.get('LLMAPI_EMBEDDING_MODEL', '') or ''
+        self.timeout = float(timeout)
+        self.retries = int(retries)
+        self.min_interval = float(min_interval)
+        self.temperature = None if temperature in (None, '') else float(temperature)
+        self.max_tokens = int(max_tokens or 0)
+        self.app_name = app_name
+        self.app_url = app_url
+        self.extra_headers = json.loads(headers) if isinstance(headers, str) else dict(headers or {})
+        self.requests = 0
+        self.errors = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.cost = 0.0
+        self.last_error = ''
+        self._last_request = 0.0
+        self._lock = threading.Lock()
+        self._models_cache = (0.0, [])
+        self.define_vars('provider', 'url', 'model', 'embedding_model', 'requests', 'errors', 'prompt_tokens',
+                         'completion_tokens', 'cost', 'last_error')
+        self.define_llmapi_sigs()
+
+    @staticmethod
+    def detect_provider(url):
+        url = str(url or '')
+        for name, (base, _) in LLMAPI_PROVIDERS.items():
+            if url and url.rstrip('/').startswith(base.split('/v1')[0].split('/api')[0]):
+                return name
+        return 'openai' if not url else 'custom'
+
+    @property
+    def is_openrouter(self):
+        return 'openrouter.ai' in self.url
+
+    def define_llmapi_sigs(self):
+        chat = [d.PStr('model', ''), d.PStr('system', ''), d.NP('temperature', 'float', ''),
+                d.PInt('max_tokens', 0), d.PStr('response_format', ''), d.PStr('reasoning', '')]
+        self.define_sig(d.PStr('op', 'status')) \
+            .set_description("URL, Anbieter, Erreichbarkeit, Key gesetzt, Zähler (Tokens, Kosten), "
+                             "bei OpenRouter Key-Limit und Guthaben") \
+            .r(success='bool', url='str', online='bool', key_set='bool', requests='int', cost='float')
+        self.define_sig(d.PStr('op', 'models'), d.PStr('kind', ''), d.PStr('search', ''), d.PInt('refresh', 0)) \
+            .set_description("Modelle (/models) mit Kontext, Preisen pro 1M Tokens und Fähigkeiten, "
+                             "kind: llm oder embedding") \
+            .r(success='bool', models='list')
+        self.define_sig(d.PStr('op', 'chat'), d.Param('messages', 'list'), *chat, d.PStr('image', ''),
+                        d.Param('tools', 'list'), d.Param('tool_runners', 'list'), d.PInt('max_tool_rounds', 5)) \
+            .set_description("Chat (/chat/completions). response_format: json, JSON-Schema oder dict; "
+                             "reasoning: low/medium/high; tools: OpenAI-Tools (tool_calls im Ergebnis); "
+                             "tool_runners: Runner-Typen, deren Ops das Modell als Tools aufrufen darf; "
+                             "außerdem top_p, stop, seed, frequency_penalty, presence_penalty, "
+                             "models (Fallback-Liste) und provider (OpenRouter), extra (dict für den Request)") \
+            .r(success='bool', response='str', reasoning='str', model='str', usage='dict', cost='float',
+               tool_calls='list', json='dict', finish_reason='str', id='str')
+        self.define_sig(d.PStr('op', 'chat'), d.Param('prompt'), *chat) \
+            .set_description("Einzelner Prompt mit optionalem Systemprompt").r(success='bool', response='str')
+        self.define_sig(d.PStr('op', 'completion'), d.Param('prompt'), d.PStr('model', ''),
+                        d.NP('temperature', 'float', ''), d.PInt('max_tokens', 256)) \
+            .set_description("Textvervollständigung (/completions)").r(success='bool', response='str', usage='dict')
+        self.define_sig(d.PStr('op', 'embed'), d.Param('input'), d.PStr('model', ''), d.PInt('dimensions', 0)) \
+            .set_description("Embeddings (/embeddings), input: Text oder Liste") \
+            .r(success='bool', embedding='list', embeddings='list', dims='int')
+        self.define_sig(d.PStr('op', 'transcribe'), d.Param('audio'), d.PStr('model', 'whisper-1'),
+                        d.PStr('language', ''), d.PStr('prompt', '')) \
+            .set_description("Audio zu Text (/audio/transcriptions), audio: Base64 oder Dateipfad") \
+            .r(success='bool', text='str')
+        self.define_sig(d.PStr('op', 'speech'), d.Param('input'), d.PStr('model', 'gpt-4o-mini-tts'),
+                        d.PStr('voice', 'alloy'), d.PStr('format', 'mp3'), d.PStr('instructions', '')) \
+            .set_description("Text zu Sprache (/audio/speech)").r(success='bool', audio='str', mime='str')
+        self.define_sig(d.PStr('op', 'image'), d.Param('prompt'), d.PStr('model', ''), d.PStr('size', '1024x1024'),
+                        d.PInt('n', 1)) \
+            .set_description("Bildgenerierung (/images/generations)").r(success='bool', images='list', urls='list')
+        self.define_sig(d.PStr('op', 'moderate'), d.Param('input'), d.PStr('model', '')) \
+            .set_description("Moderation (/moderations)").r(success='bool', flagged='bool', results='list')
+        self.define_sig(d.PStr('op', 'key')) \
+            .set_description("OpenRouter: Key-Info (Label, Verbrauch, Limit, Free-Tier)").r(success='bool')
+        self.define_sig(d.PStr('op', 'credits')) \
+            .set_description("OpenRouter: Guthaben").r(success='bool', total_credits='float', total_usage='float')
+        self.define_sig(d.PStr('op', 'generation'), d.Param('id')) \
+            .set_description("OpenRouter: Statistik einer Generierung (Kosten, Anbieter, Latenz) per id") \
+            .r(success='bool')
+
+    # -- HTTP --
+
+    def headers(self, content_type='application/json') -> dict:
+        res = {}
+        if content_type:
+            res['Content-Type'] = content_type
+        if self.key:
+            res['Authorization'] = 'Bearer ' + self.key
+        if self.is_openrouter:
+            if self.app_url:
+                res['HTTP-Referer'] = self.app_url
+            if self.app_name:
+                res['X-Title'] = self.app_name
+        res.update(self.extra_headers)
+        return res
+
+    def throttle(self):
+        with self._lock:
+            wait = self._last_request + self.min_interval - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request = time.time()
+
+    @staticmethod
+    def error_message(resp) -> str:
+        try:
+            data = resp.json()
+        except ValueError:
+            return resp.text[:500] or str(resp.status_code)
+        error = data.get('error', data) if isinstance(data, dict) else data
+        if isinstance(error, dict):
+            msg = error.get('message') or json.dumps(error)
+            raw = (error.get('metadata') or {}).get('raw') if isinstance(error.get('metadata'), dict) else None
+            return f'{msg} ({raw})' if raw else msg
+        return str(error)
+
+    def request(self, method, path, payload=None, files=None, form=None, timeout=None, raw=False):
+        """ Anfrage an url + path mit Wiederholung bei 429/5xx, raw=True liefert die Response """
+        url = self.url + path
+        headers = self.headers(None if files else 'application/json')
+        attempt = 0
+        while True:
+            self.throttle()
+            self.requests += 1
+            try:
+                if files:
+                    resp = requests.request(method, url, headers=headers, data=form, files=files,
+                                            timeout=timeout or self.timeout)
+                else:
+                    resp = requests.request(method, url, headers=headers, json=payload,
+                                            timeout=timeout or self.timeout)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                if attempt < self.retries:
+                    attempt += 1
+                    time.sleep(min(30, 2 ** attempt))
+                    continue
+                self.errors += 1
+                self.last_error = f'{self.url} nicht erreichbar: {e}'
+                raise LlmApiError(self.last_error)
+            if resp.status_code in LLMAPI_RETRY_STATUS and attempt < self.retries:
+                attempt += 1
+                retry_after = resp.headers.get('Retry-After', '')
+                try:
+                    delay = float(retry_after)
+                except ValueError:
+                    delay = 2 ** attempt
+                time.sleep(min(60.0, max(0.0, delay)))
+                continue
+            if resp.status_code >= 400:
+                self.errors += 1
+                self.last_error = f'{path}: HTTP {resp.status_code}: {self.error_message(resp)}'
+                raise LlmApiError(self.last_error, resp.status_code)
+            if raw:
+                return resp
+            try:
+                data = resp.json()
+            except ValueError:
+                raise LlmApiError(f'{path}: keine JSON-Antwort: {resp.text[:200]}')
+            # OpenRouter meldet manche Fehler mit HTTP 200
+            if isinstance(data, dict) and isinstance(data.get('error'), dict) and 'choices' not in data:
+                self.errors += 1
+                self.last_error = f"{path}: {data['error'].get('message', data['error'])}"
+                raise LlmApiError(self.last_error, data['error'].get('code', 0))
+            return data
+
+    def get(self, path, timeout=None):
+        return self.request('GET', path, timeout=timeout)
+
+    def post(self, path, payload, timeout=None):
+        return self.request('POST', path, payload, timeout=timeout)
+
+    def online(self):
+        try:
+            self.get('/models', timeout=5)
+            return True
+        except Exception:
+            return False
+
+    def track_usage(self, usage: dict) -> float:
+        usage = usage or {}
+        self.prompt_tokens += int(usage.get('prompt_tokens') or 0)
+        self.completion_tokens += int(usage.get('completion_tokens') or 0)
+        cost = usage.get('cost')
+        if isinstance(cost, (int, float)):
+            self.cost += float(cost)
+            return float(cost)
+        return 0.0
+
+    # -- Modelle --
+
+    @staticmethod
+    def per_million(value):
+        try:
+            return round(float(value) * 1_000_000, 4)
+        except (TypeError, ValueError):
+            return None
+
+    def normalize_model(self, m: dict) -> dict:
+        arch = m.get('architecture') or {}
+        inputs = arch.get('input_modalities') or []
+        outputs = arch.get('output_modalities') or []
+        params = m.get('supported_parameters') or []
+        pricing = m.get('pricing') or {}
+        mid = m.get('id', '')
+        embedding = 'embeddings' in outputs or 'embedding' in outputs or 'embed' in mid.lower()
+        return {
+            'id': mid, 'name': m.get('name') or mid, 'kind': 'embedding' if embedding else 'llm',
+            'type': 'embedding' if embedding else ('vlm' if 'image' in inputs else 'llm'),
+            'owned_by': m.get('owned_by') or (mid.split('/')[0] if '/' in mid else ''),
+            'created': m.get('created'), 'description': m.get('description', ''),
+            'context_length': m.get('context_length') or (m.get('top_provider') or {}).get('context_length'),
+            'max_completion_tokens': (m.get('top_provider') or {}).get('max_completion_tokens'),
+            'prompt_price': self.per_million(pricing.get('prompt')),
+            'completion_price': self.per_million(pricing.get('completion')),
+            'free': mid.endswith(':free') or (pricing.get('prompt') in ('0', 0) and pricing.get('completion') in ('0', 0)),
+            'vision': 'image' in inputs, 'tool_use': 'tools' in params, 'reasoning': 'reasoning' in params,
+            'structured_outputs': 'structured_outputs' in params or 'response_format' in params,
+            # kompatibel mit dem Modell-Select der LM-Studio-Seiten
+            'instances': [], 'state': ''
+        }
+
+    def models(self, refresh=False) -> list:
+        cached_at, cached = self._models_cache
+        if cached and not refresh and time.time() - cached_at < 600:
+            return cached
+        data = self.get('/models', timeout=30)
+        items = data.get('data', data.get('models', [])) if isinstance(data, dict) else data
+        res = [self.normalize_model(m) for m in items or []]
+        if self.is_openrouter:
+            try:
+                emb = self.get('/embeddings/models', timeout=30)
+                known = {m['id'] for m in res}
+                for m in emb.get('data', []):
+                    item = self.normalize_model(m)
+                    item['kind'], item['type'] = 'embedding', 'embedding'
+                    if item['id'] not in known:
+                        res.append(item)
+            except Exception:
+                pass
+        res.sort(key=lambda m: m['id'])
+        self._models_cache = (time.time(), res)
+        return res
+
+    def default_model(self, kind='llm', model=''):
+        if model:
+            return model
+        configured = self.embedding_model if kind == 'embedding' else self.model
+        if configured:
+            return configured
+        if self.provider == 'openai':
+            return 'text-embedding-3-small' if kind == 'embedding' else 'gpt-4o-mini'
+        if self.is_openrouter:
+            return 'openai/text-embedding-3-small' if kind == 'embedding' else 'openrouter/auto'
+        models = [m for m in self.models() if m['kind'] == kind]
+        if models:
+            return models[0]['id']
+        raise LlmApiError(f'Kein Modell vom Typ {kind} (model setzen)')
+
+    # -- Parameter --
+
+    @staticmethod
+    def as_list(value):
+        if value in (None, ''):
+            return []
+        if isinstance(value, str):
+            value = value.strip()
+            if value.startswith('['):
+                return json.loads(value)
+            return [value]
+        return list(value)
+
+    @staticmethod
+    def as_obj(value):
+        """ dict/list oder JSON-Text, sonst None """
+        if value in (None, ''):
+            return None
+        if isinstance(value, str):
+            value = value.strip()
+            if value[:1] in ('{', '['):
+                return json.loads(value)
+            return None
+        return value
+
+    @staticmethod
+    def number(data, key, cast, default):
+        value = data.get(key, '')
+        if value in ('', None):
+            return default
+        if cast is bool:
+            return str(value).lower() in ('1', 'true', 'yes', 'on')
+        return cast(value)
+
+    def response_format(self, value):
+        """ json -> json_object, JSON-Schema -> json_schema, dict mit type -> unverändert """
+        if value in (None, '', 'text'):
+            return None
+        if value in ('json', 'json_object'):
+            return {'type': 'json_object'}
+        obj = self.as_obj(value)
+        if obj is None:
+            raise ValueError(f'response_format {value!r}: json, JSON-Schema oder dict erwartet')
+        if obj.get('type') in ('json_object', 'json_schema', 'text'):
+            return obj
+        if 'schema' in obj:
+            return {'type': 'json_schema', 'json_schema': {'name': obj.get('name', 'result'), 'strict': True, **obj}}
+        return {'type': 'json_schema', 'json_schema': {'name': 'result', 'strict': True, 'schema': obj}}
+
+    def reasoning_params(self, value) -> dict:
+        if value in (None, '', 'none', '0'):
+            return {}
+        obj = self.as_obj(value)
+        if self.is_openrouter:
+            return {'reasoning': obj if isinstance(obj, dict) else {'effort': str(value)}}
+        return {'reasoning_effort': obj.get('effort', 'medium') if isinstance(obj, dict) else str(value)}
+
+    def chat_payload(self, messages, data) -> dict:
+        payload = {'model': self.default_model('llm', data.get('model', '')), 'messages': messages, 'stream': False}
+        temperature = self.number(data, 'temperature', float, self.temperature)
+        if temperature is not None:
+            payload['temperature'] = temperature
+        max_tokens = self.number(data, 'max_tokens', int, self.max_tokens)
+        if max_tokens and max_tokens > 0:
+            payload['max_tokens'] = max_tokens
+        for key, cast in LLMAPI_CHAT_PARAMS.items():
+            if data.get(key) not in (None, ''):
+                payload[key] = self.number(data, key, cast, None)
+        if data.get('stop') not in (None, ''):
+            payload['stop'] = self.as_list(data['stop'])
+        fmt = self.response_format(data.get('response_format'))
+        if fmt:
+            payload['response_format'] = fmt
+        payload.update(self.reasoning_params(data.get('reasoning')))
+        tools = self.as_obj(data.get('tools'))
+        if tools:
+            payload['tools'] = tools
+        if data.get('tool_choice') not in (None, ''):
+            payload['tool_choice'] = self.as_obj(data['tool_choice']) or data['tool_choice']
+        if self.is_openrouter:
+            payload['usage'] = {'include': True}
+            if data.get('models') not in (None, ''):
+                payload['models'] = self.as_list(data['models'])
+            if data.get('provider') not in (None, ''):
+                payload['provider'] = self.as_obj(data['provider']) or {'order': self.as_list(data['provider'])}
+            for key in ('transforms', 'plugins'):
+                if data.get(key) not in (None, ''):
+                    payload[key] = self.as_obj(data[key])
+        extra = self.as_obj(data.get('extra'))
+        if isinstance(extra, dict):
+            payload.update(extra)
+        return payload
+
+    @staticmethod
+    def image_url(image):
+        if isinstance(image, dict):
+            return image
+        image = str(image)
+        if not image.startswith(('data:', 'http://', 'https://')):
+            if os.path.isfile(image):
+                ext = os.path.splitext(image)[1].lower().lstrip('.') or 'jpeg'
+                with open(image, 'rb') as f:
+                    image = f'data:image/{"jpeg" if ext == "jpg" else ext};base64,' + base64.b64encode(f.read()).decode()
+            else:
+                image = 'data:image/jpeg;base64,' + image
+        return {'url': image}
+
+    def messages(self, data) -> list:
+        if data.get('messages') not in ('', None):
+            messages = [dict(m) for m in self.as_list(data['messages'])]
+        else:
+            messages = [{'role': 'user', 'content': data['prompt']}]
+        if data.get('system') and not any(m.get('role') == 'system' for m in messages):
+            messages.insert(0, {'role': 'system', 'content': data['system']})
+        images = self.as_list(data.get('images')) + ([data['image']] if data.get('image') else [])
+        if images:
+            last = messages[-1]
+            content = last['content'] if isinstance(last['content'], list) else [{'type': 'text', 'text': last['content']}]
+            last['content'] = content + [{'type': 'image_url', 'image_url': self.image_url(i)} for i in images]
+        return messages
+
+    # -- Chat --
+
+    def chat_once(self, messages, data) -> dict:
+        payload = self.chat_payload(messages, data)
+        result = self.post('/chat/completions', payload)
+        if not result.get('choices'):
+            raise LlmApiError('Antwort ohne choices: ' + json.dumps(result)[:300])
+        choice = result['choices'][0]
+        message = choice.get('message') or {}
+        content = message.get('content') or ''
+        if isinstance(content, list):
+            content = ''.join(p.get('text', '') for p in content if isinstance(p, dict))
+        reasoning = message.get('reasoning') or message.get('reasoning_content') or ''
+        if not reasoning and '</think>' in content:
+            reasoning, content = content.split('</think>', 1)
+            reasoning = reasoning.replace('<think>', '')
+        usage = result.get('usage') or {}
+        res = {'response': remove_think(content).strip(), 'reasoning': str(reasoning).strip(),
+               'model': result.get('model', payload['model']), 'usage': usage, 'cost': self.track_usage(usage),
+               'finish_reason': choice.get('finish_reason') or '', 'id': result.get('id', ''),
+               'tool_calls': message.get('tool_calls') or [], 'message': message}
+        if result.get('provider'):
+            res['provider'] = result['provider']
+        if 'response_format' in payload and res['response']:
+            try:
+                res['json'] = json.loads(self.strip_fence(res['response']))
+            except ValueError:
+                pass
+        return res
+
+    @staticmethod
+    def strip_fence(text: str) -> str:
+        text = text.strip()
+        if text.startswith('```'):
+            text = text.split('\n', 1)[1] if '\n' in text else ''
+            text = text.rsplit('```', 1)[0]
+        return text.strip()
+
+    def chat(self, messages: list, data={}) -> dict:
+        """ Chat, mit tool_runners werden Tool-Aufrufe als Jobs der Runner ausgeführt (höchstens max_tool_rounds) """
+        runner_tools = self.runner_tools(self.as_list(data.get('tool_runners')))
+        if not runner_tools:
+            res = self.chat_once(messages, data)
+            res.pop('message', None)
+            return res
+        data = {**data, 'tools': (self.as_obj(data.get('tools')) or []) + [t['tool'] for t in runner_tools.values()]}
+        messages = list(messages)
+        executed, total_cost = [], 0.0
+        usage = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+        rounds = self.number(data, 'max_tool_rounds', int, 5)
+        for i in range(rounds + 1):
+            if i == rounds:
+                data = {**data, 'tool_choice': 'none'}
+            res = self.chat_once(messages, data)
+            total_cost += res['cost']
+            for k in usage:
+                usage[k] += int(res['usage'].get(k) or 0)
+            calls = res['tool_calls']
+            unknown = [c for c in calls if (c.get('function') or {}).get('name') not in runner_tools]
+            if not calls or unknown:
+                break
+            messages.append({'role': 'assistant', 'content': res['message'].get('content') or '', 'tool_calls': calls})
+            for call in calls:
+                fn = call.get('function') or {}
+                output = self.call_runner_tool(runner_tools[fn['name']], fn.get('arguments') or '{}')
+                executed.append({'name': fn['name'], 'arguments': fn.get('arguments'), 'result': output})
+                messages.append({'role': 'tool', 'tool_call_id': call.get('id', ''),
+                                 'content': json.dumps(output, ensure_ascii=False, default=str)[:20000]})
+        res.pop('message', None)
+        res.update(cost=total_cost, usage=usage, tool_results=executed)
+        return res
+
+    # -- Runner als Tools --
+
+    def dispatcher(self):
+        parents = self.getParents() if hasattr(self, 'getParents') else []
+        for x in list(parents or []) + [self.getRoot()]:
+            if x is not None and x is not self and hasattr(x, 'loaded'):
+                return x
+            inner = getattr(x, 'jobexecutor', None)
+            if inner is not None and hasattr(inner, 'loaded'):
+                return inner
+        return None
+
+    def find_runner(self, runner_type):
+        dispatcher = self.dispatcher()
+        if dispatcher is None:
+            raise LlmApiError('kein Dispatcher für tool_runners')
+        for runner in dispatcher.loaded():
+            if getattr(runner, 'type', None) == runner_type:
+                return runner
+        raise LlmApiError(f'Runner {runner_type!r} nicht geladen')
+
+    @staticmethod
+    def tool_name(text):
+        return ''.join(c if c.isalnum() or c in '_-' else '_' for c in text)[:64]
+
+    def runner_tools(self, specs: list) -> dict:
+        """
+          specs: Runner-Typen oder "typ.op" -> {Toolname: {type, op, tool}}
+          Je Signatur mit festem op ein Tool, Parameter aus der Signatur.
+        """
+        res = {}
+        for spec in specs:
+            runner_type, _, only_op = str(spec).partition('.')
+            runner = self.find_runner(runner_type)
+            doc = (type(runner).__doc__ or '').strip().split('\n')[0].strip()
+            for sig in getattr(runner, 'signatures', []):
+                params = list(sig)
+                op = next((p.default_value for p in params if p.name == 'op'), None)
+                if only_op and op != only_op:
+                    continue
+                name = self.tool_name(f'{runner_type}__{op}' if op else runner_type)
+                if name in res:
+                    continue
+                props, required = {}, []
+                for p in params:
+                    if p.name in ('op', 'type'):
+                        continue
+                    props[p.name] = {'type': LLMAPI_JSON_TYPES.get(str(p.type).lower(), 'string')}
+                    if props[p.name]['type'] == 'array':
+                        props[p.name]['items'] = {}
+                    if p.description:
+                        props[p.name]['description'] = p.description
+                    if p.default_value in (None,) and not getattr(p, '_has_default_value', False):
+                        required.append(p.name)
+                desc = getattr(sig, 'description', '') or doc or f'Runner {runner_type}'
+                res[name] = {'type': runner_type, 'op': op, 'tool': {'type': 'function', 'function': {
+                    'name': name, 'description': str(desc)[:1000],
+                    'parameters': {'type': 'object', 'properties': props, 'required': required}}}}
+        return res
+
+    def call_runner_tool(self, tool: dict, arguments) -> dict:
+        try:
+            args = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+            job = {**args, 'type': tool['type']}
+            if tool['op']:
+                job['op'] = tool['op']
+            if tool['type'] == self.type:
+                raise LlmApiError('Runner ruft sich selbst auf')
+            result = self.dispatcher().execute(job)
+            return result if isinstance(result, dict) else {'result': result}
+        except Exception as e:
+            return {'success': False, 'message': str(e)}
+
+    # -- Jobs --
+
+    def prompt(self, prompt, data={}):
+        try:
+            return self.success('ok', **self.chat(self.messages({**data, 'prompt': prompt, 'messages': ''}), data))
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute(self, data):
+        if 'op' in data:
+            # nicht in BaseLLM.execute, dort hat prompt Vorrang vor op
+            return r.BaseJobExecutor.execute(self, data)
+        return super().execute(data)
+
+    def execute_chat(self, data):
+        try:
+            self.count += 1
+            return self.success('ok', **self.chat(self.messages(data), data))
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_completion(self, data):
+        try:
+            model = self.default_model('llm', data.get('model', ''))
+            payload = {'model': model, 'prompt': data['prompt'], 'stream': False,
+                       'max_tokens': self.number(data, 'max_tokens', int, 256) or 256}
+            temperature = self.number(data, 'temperature', float, self.temperature)
+            if temperature is not None:
+                payload['temperature'] = temperature
+            if data.get('stop') not in (None, ''):
+                payload['stop'] = self.as_list(data['stop'])
+            result = self.post('/completions', payload)
+            usage = result.get('usage') or {}
+            return self.success('ok', response=result['choices'][0].get('text', ''), model=result.get('model', model),
+                                usage=usage, cost=self.track_usage(usage))
+        except Exception as e:
+            return self.fail(str(e))
+
+    def embed(self, texts, model='', dimensions=0):
+        model = self.default_model('embedding', model)
+        payload = {'model': model, 'input': texts}
+        if dimensions:
+            payload['dimensions'] = int(dimensions)
+        result = self.post('/embeddings', payload)
+        self.track_usage(result.get('usage'))
+        return model, [e['embedding'] for e in sorted(result['data'], key=lambda e: e.get('index', 0))]
+
+    def execute_embed(self, data):
+        try:
+            texts = self.as_list(data['input'])
+            model, embeddings = self.embed(texts, data.get('model', ''), self.number(data, 'dimensions', int, 0))
+            return self.success('ok', model=model, embedding=embeddings[0] if embeddings else [],
+                                embeddings=embeddings, dims=len(embeddings[0]) if embeddings else 0)
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_models(self, data={}):
+        try:
+            models = self.models(self.number(data, 'refresh', bool, False))
+            if data.get('kind'):
+                models = [m for m in models if m['kind'] == data['kind']]
+            search = str(data.get('search') or '').lower()
+            if search:
+                models = [m for m in models if search in m['id'].lower() or search in str(m['name']).lower()]
+            return self.success(models=models)
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_status(self, data={}):
+        res = {'url': self.url, 'provider': self.provider, 'online': self.online(), 'key_set': bool(self.key),
+               'model': self.model, 'embedding_model': self.embedding_model, 'requests': self.requests,
+               'errors': self.errors, 'prompt_tokens': self.prompt_tokens, 'completion_tokens': self.completion_tokens,
+               'cost': round(self.cost, 6), 'last_error': self.last_error, 'openrouter': self.is_openrouter}
+        if self.is_openrouter and self.key and res['online']:
+            try:
+                res['key_info'] = self.get('/key', timeout=10).get('data', {})
+            except Exception as e:
+                res['key_info'] = {'error': str(e)}
+        return self.success(**res)
+
+    def openrouter_only(self):
+        if not self.is_openrouter:
+            raise LlmApiError('nur mit OpenRouter verfügbar')
+
+    def execute_key(self, data={}):
+        try:
+            self.openrouter_only()
+            return self.success(**self.get('/key', timeout=10).get('data', {}))
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_credits(self, data={}):
+        try:
+            self.openrouter_only()
+            return self.success(**self.get('/credits', timeout=10).get('data', {}))
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_generation(self, data):
+        try:
+            self.openrouter_only()
+            from urllib.parse import quote
+            return self.success(**self.get('/generation?id=' + quote(str(data['id'])), timeout=10).get('data', {}))
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_transcribe(self, data):
+        try:
+            audio = data['audio']
+            if isinstance(audio, str) and os.path.isfile(audio):
+                name = os.path.basename(audio)
+                with open(audio, 'rb') as f:
+                    content = f.read()
+            else:
+                name = data.get('filename', 'audio.mp3')
+                content = base64.b64decode(str(audio).split(',', 1)[-1])
+            form = {'model': data.get('model') or 'whisper-1'}
+            for key in ('language', 'prompt', 'temperature', 'response_format'):
+                if data.get(key) not in (None, ''):
+                    form[key] = str(data[key])
+            result = self.request('POST', '/audio/transcriptions', files={'file': (name, content)}, form=form)
+            return self.success('ok', **(result if isinstance(result, dict) else {'text': str(result)}))
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_speech(self, data):
+        try:
+            fmt = data.get('format') or 'mp3'
+            payload = {'model': data.get('model') or 'gpt-4o-mini-tts', 'input': data['input'],
+                       'voice': data.get('voice') or 'alloy', 'response_format': fmt}
+            if data.get('instructions'):
+                payload['instructions'] = data['instructions']
+            resp = self.request('POST', '/audio/speech', payload, raw=True)
+            mime = resp.headers.get('Content-Type', f'audio/{fmt}')
+            return self.success('ok', audio=base64.b64encode(resp.content).decode(), mime=mime, format=fmt)
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_image(self, data):
+        try:
+            payload = {'prompt': data['prompt'], 'n': self.number(data, 'n', int, 1),
+                       'size': data.get('size') or '1024x1024'}
+            if data.get('model'):
+                payload['model'] = data['model']
+            for key in ('quality', 'style', 'background', 'response_format'):
+                if data.get(key):
+                    payload[key] = data[key]
+            result = self.post('/images/generations', payload)
+            items = result.get('data', [])
+            return self.success('ok', images=[i['b64_json'] for i in items if i.get('b64_json')],
+                                urls=[i['url'] for i in items if i.get('url')],
+                                revised_prompts=[i.get('revised_prompt', '') for i in items])
+        except Exception as e:
+            return self.fail(str(e))
+
+    def execute_moderate(self, data):
+        try:
+            payload = {'input': data['input']}
+            if data.get('model'):
+                payload['model'] = data['model']
+            result = self.post('/moderations', payload)
+            results = result.get('results', [])
+            return self.success('ok', flagged=any(x.get('flagged') for x in results), results=results)
+        except Exception as e:
+            return self.fail(str(e))
+
+    # -- Web --
+
+    PAGES = [('index', 'Status'), ('models', 'Modelle'), ('chat', 'Chat'), ('embeddings', 'Embeddings'),
+             ('queue', 'Queue')]
+
+    def part_page(self, p: b.Page, name, html, js):
+        p.nav(*[(title, self.link(page)) for page, title in self.PAGES], active=self.link(name))
+        cfg = {'type': self.type, 'url': self.url, 'model': self.model, 'embedding_model': self.embedding_model}
+        cfg = json.dumps(cfg).replace('</', '<\\/')
+        p(f'<style>{LMSTUDIO_CSS}</style>')
+        p(f'<div class="lms">{html}</div>')
+        p(f'<script>(function() {{\nconst LMS = {cfg};\n{LMSTUDIO_JS}\n{js}\n}})();</script>')
+
+    def part_index(self, p: b.Page, params={}):
+        self.part_page(p, 'index', LLMAPI_STATUS_HTML, LLMAPI_STATUS_JS)
+
+    def part_models(self, p: b.Page, params={}):
+        self.part_page(p, 'models', LLMAPI_MODELS_HTML, LLMAPI_MODELS_JS)
+
+    def part_chat(self, p: b.Page, params={}):
+        self.part_page(p, 'chat', LMSTUDIO_CHAT_HTML + LLMAPI_CHAT_EXTRA_HTML, LMSTUDIO_CHAT_JS + LLMAPI_CHAT_EXTRA_JS)
+
+    def part_embeddings(self, p: b.Page, params={}):
+        self.part_page(p, 'embeddings', LMSTUDIO_EMBED_HTML, LMSTUDIO_EMBED_JS)
+
+    def part_queue(self, p: b.Page, params={}):
+        p.nav(*[(title, self.link(page)) for page, title in self.PAGES], active=self.link('queue'))
+        part_queue_prompts(p, self)
+
+
+class OpenAiLLM(LlmApi):
+    """
+    Kompatibel zum früheren gptllm (OPENAI_MODEL, OPENAI_KEY, OPENAI_BASEURL), ohne openai-Paket.
+    """
+
+    MODELS = ['gpt-4o', 'gpt-4o-mini', 'gpt-4']
+
+    def __init__(self, api_key=None, args: u.Args = None, type='gptllm', model=None, url=None, **kwargs):
+        if args is None:
+            args = u.Args()
+        super().__init__(type=type, model=model or args.get('OPENAI_MODEL', 'gpt-4o'),
+                         key=api_key or args.get('OPENAI_KEY', None) or args.get('OPENAI_API_KEY', None),
+                         url=url or args.get('OPENAI_BASEURL', None), temperature=kwargs.pop('temperature', 0),
+                         args=args, **kwargs)
+
+
+LLMAPI_STATUS_HTML = """
+<h2>API</h2>
+<div class="lms-row"><label>URL</label><code id="lms-url"></code> <span id="lms-provider" class="lms-tag"></span></div>
+<div class="lms-row"><label>Status</label><span><span class="lms-dot" id="lms-dot"></span><span id="lms-state">...</span></span></div>
+<div class="lms-row"><label>API-Key</label><span id="lms-key"></span></div>
+<div class="lms-row"><label>Modell</label><code id="lms-model-cfg"></code></div>
+<div class="lms-row"><label>Embedding-Modell</label><code id="lms-emb-cfg"></code></div>
+<div class="lms-row"><label>Anfragen</label><span id="lms-requests"></span></div>
+<div class="lms-row"><label>Tokens</label><span id="lms-tokens"></span></div>
+<div class="lms-row"><label>Kosten</label><span id="lms-cost"></span></div>
+<div class="lms-row"><label>Letzter Fehler</label><span id="lms-error"></span></div>
+<div id="lms-or" style="display: none">
+  <h2>OpenRouter</h2>
+  <div class="lms-row"><label>Key</label><span id="lms-or-key"></span></div>
+  <div class="lms-row"><label>Guthaben</label><span id="lms-credits">-</span> <button id="lms-credits-btn">Abfragen</button></div>
+</div>
+<div class="lms-row"><button id="lms-refresh">Aktualisieren</button></div>
+<div class="lms-msg" id="lms-msg"></div>
+"""
+
+LLMAPI_STATUS_JS = r"""
+(function() {
+  const money = (v) => v == null ? '-' : '$' + Number(v).toFixed(4);
+  function refresh() {
+    job({ op: 'status' }).then((r) => {
+      if (!r.success) { msg('lms-msg', r.message, true); return; }
+      $('lms-url').textContent = r.url;
+      $('lms-provider').textContent = r.provider;
+      $('lms-dot').classList.toggle('on', r.online);
+      $('lms-state').textContent = r.online ? 'erreichbar' : 'nicht erreichbar';
+      $('lms-key').textContent = r.key_set ? 'gesetzt' : 'nicht gesetzt';
+      $('lms-model-cfg').textContent = r.model || '(Standard)';
+      $('lms-emb-cfg').textContent = r.embedding_model || '(Standard)';
+      $('lms-requests').textContent = r.requests + ' (' + r.errors + ' Fehler)';
+      $('lms-tokens').textContent = r.prompt_tokens + ' Prompt + ' + r.completion_tokens + ' Antwort';
+      $('lms-cost').textContent = money(r.cost);
+      $('lms-error').textContent = r.last_error || '-';
+      $('lms-or').style.display = r.openrouter ? '' : 'none';
+      const k = r.key_info || {};
+      $('lms-or-key').textContent = k.error ? k.error : (k.label || '') + ' | Verbrauch ' + money(k.usage) +
+        ' | Limit ' + (k.limit == null ? 'keins' : money(k.limit)) +
+        (k.limit_remaining != null ? ' | übrig ' + money(k.limit_remaining) : '') + (k.is_free_tier ? ' | Free-Tier' : '');
+    });
+  }
+  $('lms-credits-btn').addEventListener('click', () => job({ op: 'credits' }).then((r) => {
+    $('lms-credits').textContent = r.success ? money(r.total_credits - r.total_usage) + ' (' + money(r.total_usage) +
+      ' von ' + money(r.total_credits) + ' verbraucht)' : r.message;
+  }));
+  $('lms-refresh').addEventListener('click', refresh);
+  refresh();
+})();
+"""
+
+LLMAPI_MODELS_HTML = """
+<h2>Modelle</h2>
+<div class="lms-row"><label>Filter</label>
+  <select id="lms-kind"><option value="">alle</option><option value="llm">LLM</option>
+    <option value="embedding">Embedding</option></select>
+  <input type="text" id="lms-search" placeholder="Suche (z.B. claude, :free)" />
+  <label><input type="checkbox" id="lms-vision" /> Vision</label>
+  <label><input type="checkbox" id="lms-tools" /> Tools</label>
+  <label><input type="checkbox" id="lms-free" /> kostenlos</label>
+  <button id="lms-refresh">Neu laden</button></div>
+<div class="lms-msg" id="lms-msg"></div>
+<table class="lms-table" id="lms-table">
+  <thead><tr><th>Modell</th><th>Typ</th><th>Kontext</th><th>$/1M Prompt</th><th>$/1M Antwort</th></tr></thead>
+  <tbody></tbody>
+</table>
+"""
+
+LLMAPI_MODELS_JS = r"""
+(function() {
+  const tbody = document.querySelector('#lms-table tbody');
+  let all = [];
+  function render() {
+    const s = $('lms-search').value.toLowerCase();
+    const list = all.filter((m) => (!s || (m.id + ' ' + m.name).toLowerCase().includes(s)) &&
+      (!$('lms-vision').checked || m.vision) && (!$('lms-tools').checked || m.tool_use) && (!$('lms-free').checked || m.free));
+    tbody.innerHTML = list.slice(0, 500).map((m) => {
+      const tags = ['vision', 'tool_use', 'reasoning', 'structured_outputs', 'free'].filter((t) => m[t])
+        .map((t) => '<span class="lms-tag">' + t + '</span>').join('');
+      return '<tr><td><b>' + esc(m.name) + '</b><br /><code>' + esc(m.id) + '</code></td><td>' + esc(m.kind) +
+        '<br />' + tags + '</td><td>' + esc(m.context_length || '') + '</td><td>' +
+        esc(m.prompt_price == null ? '' : m.prompt_price) + '</td><td>' +
+        esc(m.completion_price == null ? '' : m.completion_price) + '</td></tr>';
+    }).join('');
+    msg('lms-msg', list.length + ' von ' + all.length + ' Modellen');
+  }
+  function load(refresh) {
+    msg('lms-msg', 'Lade ...');
+    job({ op: 'models', kind: $('lms-kind').value, refresh: refresh ? 1 : 0 }).then((r) => {
+      if (!r.success) { msg('lms-msg', r.message, true); return; }
+      all = r.models;
+      render();
+    });
+  }
+  $('lms-kind').addEventListener('change', () => load(false));
+  ['lms-search', 'lms-vision', 'lms-tools', 'lms-free'].forEach((id) => $(id).addEventListener('input', render));
+  $('lms-refresh').addEventListener('click', () => load(true));
+  load(false);
+})();
+"""
+
+# Zusatzoptionen der Chat-Seite: Werte gehen über einen Hook in job() mit
+LLMAPI_CHAT_EXTRA_HTML = """
+<div class="lms-row"><label>Erweitert</label>
+  <label><input type="checkbox" id="lms-json" /> JSON-Antwort</label>
+  Reasoning <select id="lms-reasoning"><option value="">aus</option><option>low</option><option>medium</option>
+    <option>high</option></select>
+  Tool-Runner <input type="text" id="lms-tool-runners" placeholder="z.B. rag, order_extract" style="width: 220px" /></div>
+"""
+
+LLMAPI_CHAT_EXTRA_JS = r"""
+(function() {
+  const orig = job;
+  job = function(data) {
+    if (data.op === 'chat') {
+      if ($('lms-json').checked) data.response_format = 'json';
+      if ($('lms-reasoning').value) data.reasoning = $('lms-reasoning').value;
+      const tr = $('lms-tool-runners').value.split(',').map((s) => s.trim()).filter((s) => s);
+      if (tr.length) data.tool_runners = JSON.stringify(tr);
+    }
+    return orig(data).then((r) => {
+      // nach dem Handler der Chat-Seite, der lms-stats neu setzt
+      if (r && r.cost) setTimeout(() => { $('lms-stats').textContent += ' | $' + Number(r.cost).toFixed(5); }, 0);
+      if (r && r.tool_results && r.tool_results.length) {
+        setTimeout(() => msg('lms-msg', 'Tools: ' + r.tool_results.map((t) => t.name).join(', ')), 0);
+      }
+      return r;
+    });
+  };
 })();
 """
 
